@@ -4,6 +4,7 @@
 #include "common_registers.slang"
 
 #include "common/common_lighting_structs.slang"
+#include "common/math/common.slang"
 
 
 static const uint SDSM_FILL_SPLIT_BOUNDS_CS_GROUP_SIZE_X = 32;
@@ -18,34 +19,42 @@ struct GPU_SdsmSplitViewBounds
     }
 
     [mutating]
-    void Update<bool isAtomic>(in float3 xyz)
+    void Update<bool isAtomic>(in float3 minXYZ, in float3 maxXYZ)
     {
-        const uint3 xyzUint = FloatToSortableUint(xyz);
+        const uint3 minUint = FloatToSortableUint(minXYZ);
+        const uint3 maxUint = FloatToSortableUint(maxXYZ);
 
         if (isAtomic) {
-            InterlockedMin(minXYZUint.x, xyzUint.x);
-            InterlockedMin(minXYZUint.y, xyzUint.y);
-            InterlockedMin(minXYZUint.z, xyzUint.z);
-    
-            InterlockedMax(maxXYZUint.x, xyzUint.x);
-            InterlockedMax(maxXYZUint.y, xyzUint.y);
-            InterlockedMax(maxXYZUint.z, xyzUint.z);
-        } else {
-            minXYZUint.x = min(minXYZUint.x, xyzUint.x);
-            minXYZUint.y = min(minXYZUint.y, xyzUint.y);
-            minXYZUint.z = min(minXYZUint.z, xyzUint.z);
+            InterlockedMin(minXYZUint.x, minUint.x);
+            InterlockedMin(minXYZUint.y, minUint.y);
+            InterlockedMin(minXYZUint.z, minUint.z);
 
-            maxXYZUint.x = max(maxXYZUint.x, xyzUint.x);
-            maxXYZUint.y = max(maxXYZUint.y, xyzUint.y);
-            maxXYZUint.z = max(maxXYZUint.z, xyzUint.z);
+            InterlockedMax(maxXYZUint.x, maxUint.x);
+            InterlockedMax(maxXYZUint.y, maxUint.y);
+            InterlockedMax(maxXYZUint.z, maxUint.z);
+        } else {
+            minXYZUint.x = min(minXYZUint.x, minUint.x);
+            minXYZUint.y = min(minXYZUint.y, minUint.y);
+            minXYZUint.z = min(minXYZUint.z, minUint.z);
+
+            maxXYZUint.x = max(maxXYZUint.x, maxUint.x);
+            maxXYZUint.y = max(maxXYZUint.y, maxUint.y);
+            maxXYZUint.z = max(maxXYZUint.z, maxUint.z);
         }
     }
 
     [mutating]
-    void Update<bool isAtomic>(in float3 minXYZ, in float3 maxXYZ)
+    void Update<bool isAtomic>(in float3 xyz)
     {
-        Update<isAtomic>(minXYZ);
-        Update<isAtomic>(maxXYZ);
+        Update<isAtomic>(xyz, xyz);
+    }
+
+    [mutating]
+    void Merge<bool isAtomic>(in GPU_SdsmSplitViewBounds bounds)
+    {
+        if (bounds.isValid) {
+            Update<isAtomic>(bounds.minXYZ, bounds.maxXYZ);
+        }
     }
 
     GPU_SBox ToSBox()
@@ -66,6 +75,16 @@ struct GPU_SdsmSplitViewBounds
     property bool isValid
     {
         get { return all(minXYZ <= maxXYZ); }
+    }
+
+    property float3 size
+    {
+        get { return maxXYZ - minXYZ; }
+    }
+
+    property bool isZero
+    {
+        get { return IS_ZERO(size); }
     }
 
     private static const uint MIN_INIT = FloatToSortableUint(M3D_FLT_MAX);

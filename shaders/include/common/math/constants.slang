@@ -93,4 +93,11 @@ static const float4x3 M3D_IDENTITY_4X3 = float4x3(
 static const uint M3D_CUBEMAP_FACE_COUNT = 6;
 
 
+#ifdef ENV_REVERSED_Z
+    static const float M3D_FAR_Z = 0.f;
+#else
+    static const float M3D_FAR_Z = 1.f;
+#endif
+
+
 #endif

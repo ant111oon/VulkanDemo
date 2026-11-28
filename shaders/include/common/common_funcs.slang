@@ -25,25 +25,13 @@ float3 GetScreenQuadVertNDC(in uint vertID)
         float2(1.f,  TOP_SCREEN_NDC_Y)
     };
 
-#ifdef ENV_REVERSED_Z
-    static const float z = 0.f;
-#else
-    static const float z = 1.f;
-#endif
-
-    return float3(QUAD_VERTS_XY[vertID], z);
+    return float3(QUAD_VERTS_XY[vertID], M3D_FAR_Z);
 }
 
 
 bool IsBackgroundDepth(in float depth)
 {
-#ifdef ENV_REVERSED_Z
-    static const float backgroundDepth = 0.f;
-#else
-    static const float backgroundDepth = 1.f;
-#endif
-
-    return IS_EQUAL(depth, backgroundDepth);
+    return IS_EQUAL(depth, M3D_FAR_Z);
 }
 
 #endif
