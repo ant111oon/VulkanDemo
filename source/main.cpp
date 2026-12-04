@@ -678,12 +678,15 @@ static_assert(sizeof(GPU_DepthPushConst) == 4);
 
 struct GPU_HzbGenPushConst
 {
-    uint2 srcMipResolution;
-    uint2 dstMipResolution;
+    uint2 srcSize;
+    uint2 dstBaseMipSize;
+
+    uint dstMipCount;
 };
-static_assert(offsetof(GPU_HzbGenPushConst, srcMipResolution) == 0);
-static_assert(offsetof(GPU_HzbGenPushConst, dstMipResolution) == 8);
-static_assert(sizeof(GPU_HzbGenPushConst) == 16);
+static_assert(offsetof(GPU_HzbGenPushConst, srcSize)        == 0);
+static_assert(offsetof(GPU_HzbGenPushConst, dstBaseMipSize) == 8);
+static_assert(offsetof(GPU_HzbGenPushConst, dstMipCount)    == 16);
+static_assert(sizeof(GPU_HzbGenPushConst) == 20);
 
 
 struct GPU_DepthReductionPushConst
@@ -1152,7 +1155,7 @@ static constexpr size_t DEPTH_CAM_DATA_CB_DESCRIPTOR_SLOT = 0;
 static constexpr size_t DEPTH_INST_ID_QUEUE_DESCRIPTOR_SLOT = 1;
 
 static constexpr size_t HZB_SRC_MIP_DESCRIPTOR_SLOT = 0;
-static constexpr size_t HZB_DST_MIP_UAV_DESCRIPTOR_SLOT = 1;
+static constexpr size_t HZB_DST_MIP_UAVS_DESCRIPTOR_SLOT = 1;
 
 static constexpr size_t GBUFFER_CAM_DATA_CB_DESCRIPTOR_SLOT = 0;
 static constexpr size_t GBUFFER_INST_ID_QUEUE_DESCRIPTOR_SLOT = 1;
@@ -1261,6 +1264,9 @@ static constexpr uint32_t GEOM_SORT_CS_GROUP_SIZE = 256;
 static constexpr uint32_t GEOM_BATCH_CS_GROUP_SIZE = 512;
 
 static constexpr uint32_t HZB_BUILD_CS_GROUP_SIZE = 16;
+
+static constexpr uint32_t HZB_GEN_MAX_MIPS_PER_DISPATCH = 5;
+static_assert((1u << (HZB_GEN_MAX_MIPS_PER_DISPATCH - 1)) == HZB_BUILD_CS_GROUP_SIZE);
 
 static constexpr uint32_t DEPTH_REDUCTION_CS_GROUP_SIZE = 256;
 
@@ -3519,7 +3525,7 @@ static void CreateHZBGenDescriptorSetLayout()
 
     std::array descriptors = {
         vkn::DescriptorInfo::Create(HZB_SRC_MIP_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(HZB_DST_MIP_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT),
+        vkn::DescriptorInfo::Create(HZB_DST_MIP_UAVS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, HZB_GEN_MAX_MIPS_PER_DISPATCH, VK_SHADER_STAGE_COMPUTE_BIT),
     };
 
     createInfo.descriptorInfos = descriptors;
@@ -6631,71 +6637,92 @@ static void GenerateHzbPass(
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    glm::uvec2 srcMipSize = glm::uvec2(srcDepthTex.GetSizeX(), srcDepthTex.GetSizeY());
-    glm::uvec2 dstMipSize = glm::uvec2(hzb.GetSizeX(), hzb.GetSizeY());
+    const glm::uvec2 hzbSize = glm::uvec2(hzb.GetSizeX(), hzb.GetSizeY());
+    const uint32_t hzbMipCount = hzb.GetMipCount();
 
-    for (uint32_t mip = 0; mip < hzb.GetMipCount(); ++mip) {
-        vkn::Texture& srcTex = mip == 0 ? srcDepthTex : hzb;
-        vkn::Texture& dstTex = hzb;
-        const uint32_t srcMip = mip == 0 ? 0 : mip - 1;
-        const uint32_t dstMip = mip == 0 ? 0 : mip;
+    // The in-group reduction relies on every mip being exactly half of the previous one
+    CORE_ASSERT(std::has_single_bit(hzbSize.x) && std::has_single_bit(hzbSize.y));
+    CORE_ASSERT(hzbMipViews.size() == hzbMipCount);
 
-        vkn::TextureView& srcMipView = mip == 0 ? srcDepthTexView : hzbMipViews[mip - 1];
-        vkn::TextureView& dstMipView = hzbMipViews[mip];
+    glm::uvec2 srcSize = glm::uvec2(srcDepthTex.GetSizeX(), srcDepthTex.GetSizeY());
 
-        cmdBuffer
-            .BeginBarrierList()
-                .AddTextureBarrier(
-                    srcTex,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 
-                    VK_ACCESS_2_SHADER_READ_BIT, 
-                    mip == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 
-                    srcMip,
-                    1, 
-                    0,
-                    1)
-                .AddTextureBarrier(
-                    dstTex,
-                    VK_IMAGE_LAYOUT_GENERAL,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 
-                    VK_ACCESS_2_SHADER_WRITE_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT,
-                    dstMip,
-                    1)
-            .Push();
+    for (uint32_t baseMip = 0; baseMip < hzbMipCount; baseMip += HZB_GEN_MAX_MIPS_PER_DISPATCH) {
+        const uint32_t mipCount = glm::min(HZB_GEN_MAX_MIPS_PER_DISPATCH, hzbMipCount - baseMip);
+        const glm::uvec2 dstBaseMipSize = glm::max(hzbSize >> baseMip, ONEU2);
 
-        cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array {
-            vkn::PushDescriptor::SampledTexture(HZB_SRC_MIP_DESCRIPTOR_SLOT, 0, srcMipView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            vkn::PushDescriptor::StorageTexture(HZB_DST_MIP_UAV_DESCRIPTOR_SLOT, 0, dstMipView, VK_IMAGE_LAYOUT_GENERAL),
-        });
+        vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+        if (baseMip == 0) {
+            barriers.AddTextureBarrier(
+                srcDepthTex,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT,
+                VK_IMAGE_ASPECT_DEPTH_BIT,
+                0, 1,
+                0, 1);
+        } else {
+            // Mips of the previous dispatch are complete. Its last mip is the source of this one
+            barriers.AddTextureBarrier(
+                hzb,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMip - HZB_GEN_MAX_MIPS_PER_DISPATCH, HZB_GEN_MAX_MIPS_PER_DISPATCH);
+        }
+
+        barriers.AddTextureBarrier(
+            hzb,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMip, mipCount);
+
+        barriers.Push();
+
+        vkn::TextureView& srcMipView = baseMip == 0 ? srcDepthTexView : hzbMipViews[baseMip - 1];
+
+        std::array<vkn::PushDescriptor, 1 + HZB_GEN_MAX_MIPS_PER_DISPATCH> descriptors;
+        descriptors[0] = vkn::PushDescriptor::SampledTexture(HZB_SRC_MIP_DESCRIPTOR_SLOT, 0, srcMipView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        for (uint32_t i = 0; i < HZB_GEN_MAX_MIPS_PER_DISPATCH; ++i) {
+            // Elements past mipCount are never written, but each element of a used binding must hold a valid descriptor
+            const uint32_t mip = baseMip + glm::min(i, mipCount - 1);
+            descriptors[1 + i] = vkn::PushDescriptor::StorageTexture(HZB_DST_MIP_UAVS_DESCRIPTOR_SLOT, i, hzbMipViews[mip], VK_IMAGE_LAYOUT_GENERAL);
+        }
+
+        cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, descriptors);
 
         cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, GPU_HzbGenPushConst {
-            .srcMipResolution = srcMipSize,
-            .dstMipResolution = dstMipSize
+            .srcSize = srcSize,
+            .dstBaseMipSize = dstBaseMipSize,
+            .dstMipCount = mipCount
         });
 
         cmdBuffer.CmdDispatch(
-            math::CeilDiv(dstMipSize.x, HZB_BUILD_CS_GROUP_SIZE), 
-            math::CeilDiv(dstMipSize.y, HZB_BUILD_CS_GROUP_SIZE),
+            math::CeilDiv(dstBaseMipSize.x, HZB_BUILD_CS_GROUP_SIZE),
+            math::CeilDiv(dstBaseMipSize.y, HZB_BUILD_CS_GROUP_SIZE),
             1u
         );
 
-        srcMipSize = dstMipSize;
-        dstMipSize = glm::max(srcMipSize >> 1u, ONEU2);
+        srcSize = glm::max(hzbSize >> (baseMip + mipCount - 1), ONEU2);
     }
 
-    // To get all mips in same layout
+    // To get all mips in same layout: only the mips of the last dispatch are still in GENERAL
+    const uint32_t lastBaseMip = (hzbMipCount - 1) / HZB_GEN_MAX_MIPS_PER_DISPATCH * HZB_GEN_MAX_MIPS_PER_DISPATCH;
+
     cmdBuffer
         .BeginBarrierList()
             .AddTextureBarrier(
-                hzb, 
+                hzb,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_READ_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
-                hzb.GetMipCount() - 1,
-                1)
+                lastBaseMip,
+                hzbMipCount - lastBaseMip)
         .Push();
 }
 
@@ -7799,7 +7826,7 @@ static void CsmTypedPass(vkn::CmdBuffer& cmdBuffer)
 
 void CsmRenderPass(vkn::CmdBuffer& cmdBuffer)
 {
-    static constexpr const char* passName = "Render";
+    static constexpr const char* passName = "CSM_Render";
     static constexpr uint32_t passColor = 0x777F85;
 
     TM_MARKER_C(passColor, passName);

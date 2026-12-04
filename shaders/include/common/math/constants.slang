@@ -94,8 +94,10 @@ static const uint M3D_CUBEMAP_FACE_COUNT = 6;
 
 
 #ifdef ENV_REVERSED_Z
+    static const float M3D_NEAR_Z = 1.f;
     static const float M3D_FAR_Z = 0.f;
 #else
+    static const float M3D_NEAR_Z = 0.f;
     static const float M3D_FAR_Z = 1.f;
 #endif
 
