@@ -57,7 +57,7 @@ Descriptors use two sets per pipeline:
 4. Globals `s_*` — resources, CPU-side scene data, and tweakable settings (CSM, PCF/PCSS, debug toggles).
 5. `Create*()` — init: device, RTs (`CreateDynamicRenderTargets`, recreated on resize), samplers, `CreateDescriptors()`, then `Create*DescriptorSetLayout`, `Create*PSOLayout` and `Create*PSO`, all wired up in `CreateDescriptorSetLayouts()` / `CreatePipelines()`.
 6. Scene loading — `LoadScene()` → fastgltf → `LoadScene{Mesh,Samplers,Material,Textures,Inst}Data` (meshoptimizer generates up to `GEOM_MAX_LOD_COUNT` LODs) → `UploadGPU*`.
-7. Passes, in frame order (`RenderScene()`): `PrevFrameHzbPass` → `MainViewPass` (GPU cull → radix sort → batch → depth prepass → HZB) → `CsmPass` (SDSM depth reduction → split fitting → per-split cull + depth) → `DeferredPass` (GBuffer + lighting) → `ForwardPass` (skybox) → `PostProcessingPass` (tonemap) → `DebugPass` (debug primitives, RT viewer, ImGui) → `ResolveToBackbufferPass`.
+7. Passes, in frame order (`RenderScene()`): `PrevFrameHzbPass` → `MainViewPass` (GPU cull → radix sort → batch → depth prepass → HZB) → `CsmPass` (SDSM depth reduction → split fitting → per-split cull + depth) → `GBufferRenderPass` → `DeferredLightingPass` → `ForwardPass` (skybox) → `PostProcessingPass` (tonemap) → `DebugPass` (debug primitives, RT viewer, ImGui) → `ResolveToBackbufferPass`.
 8. `main()` → init sequence → IBL precompute via `ImmediateSubmitQueue` → `ProcessFrame()` loop.
 
 ### Shaders (`shaders/`)

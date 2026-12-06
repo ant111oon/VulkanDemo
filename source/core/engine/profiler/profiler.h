@@ -7,6 +7,13 @@
 
 #if defined(ENG_PROFILING_ENABLED)
 #include "render/core/vulkan/vk_cmd.h"
+#include "render/core/vulkan/vk_query.h"
+
+#include <chrono>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include <tracy/Tracy.hpp>
 #include <tracy/TracyVulkan.hpp>
@@ -16,41 +23,169 @@
 
 namespace eng
 {
-    class GpuProfiler
+    struct ScopeSample
+    {
+        bool IsRoot() const { return parentKey == 0; }
+
+        uint64_t key;
+        uint64_t parentKey;
+
+        std::string_view name;
+        uint32_t color;
+
+        float cpuMs;
+        float gpuMs;
+        bool isGpuValid;
+    };
+
+
+    class PassStats
     {
     public:
-        static GpuProfiler& Instance();
+        static constexpr uint32_t HISTORY_SIZE = 256;
+
+        struct History
+        {
+            void Push(float sample);
+
+            std::array<float, HISTORY_SIZE> samples = {};
+            uint32_t count = 0;
+            uint32_t head = 0;
+
+            float avg = 0.f;
+            float min = 0.f;
+            float max = 0.f;
+        };
+
+        struct Node
+        {
+            std::string name;
+            std::vector<uint64_t> children;
+
+            History cpu;
+            History gpu;
+
+            uint64_t lastSeenFrame = 0;
+            uint32_t color = 0;
+
+            float frameCpuMs = 0.f;
+            float frameGpuMs = 0.f;
+            bool isFrameGpuValid = false;
+        };
 
     public:
-        ENG_DECL_CLASS_NO_COPIABLE(GpuProfiler);
-        ENG_DECL_CLASS_NO_MOVABLE(GpuProfiler);
+        void AddFrame(std::span<const ScopeSample> scopes, uint32_t droppedScopeCount);
+        void AddFrameTime(float frameTimeMs);
 
-        ~GpuProfiler();
+        void Clear();
 
-        GpuProfiler& Create(vkn::Device* pDevice);
-        GpuProfiler& Destroy();
+        std::span<const uint64_t> GetRootKeys() const;
+        const Node* FindNode(uint64_t key) const;
 
-        const GpuProfiler& BeginCmdGroup(vkn::CmdBuffer& cmd, std::string_view groupName) const;
-        const GpuProfiler& BeginCmdGroup(vkn::CmdBuffer& cmd, std::string_view groupName, uint32_t color = 0x7f7f7f) const;
+        const History& GetFrameTimeHistory() const;
 
-        const GpuProfiler& EndCmdGroup(vkn::CmdBuffer& cmd) const;
+        // Scopes of the last added frame that were not profiled because of the per frame scope limit
+        uint32_t GetDroppedScopeCount() const;
 
-        const GpuProfiler& CollectCmdStats(vkn::CmdBuffer& cmd) const;
+    private:
+        std::unordered_map<uint64_t, Node> m_nodes;
+        std::vector<uint64_t> m_rootKeys;
+        std::vector<uint64_t> m_frameKeys;
+
+        History m_frameTime;
+
+        uint64_t m_frameCount = 0;
+        uint32_t m_droppedScopeCount = 0;
+    };
+
+
+    class Profiler
+    {
+    public:
+        static constexpr uint32_t MAX_SCOPES_PER_FRAME = 1024;
+
+    public:
+        static Profiler& Instance();
+
+    public:
+        ENG_DECL_CLASS_NO_COPIABLE(Profiler);
+        ENG_DECL_CLASS_NO_MOVABLE(Profiler);
+
+        ~Profiler();
+
+        Profiler& Create(vkn::Device* pDevice);
+        Profiler& Destroy();
+
+        // The GPU must have finished the previously profiled frame: its timings are read back here
+        Profiler& BeginFrame(vkn::CmdBuffer& cmd);
+        // All the frame's scopes must be closed. Must be called outside of a render pass.
+        Profiler& EndFrame(vkn::CmdBuffer& cmd);
+
+        // Opens a debug label. Returns true if the scope is also timed: cmd is the frame command buffer and
+        // MAX_SCOPES_PER_FRAME isn't reached. The returned value must be passed to EndScope().
+        bool BeginScope(vkn::CmdBuffer& cmd, std::string_view name, uint32_t color);
+        void EndScope(vkn::CmdBuffer& cmd, bool isTimed);
+
+        const PassStats& GetPassStats() const;
 
         TracyVkCtx GetTracyCtx() const;
 
+        bool IsGpuTimingSupported() const;
         bool IsCreated() const;
 
     private:
-        GpuProfiler() = default;
+        using Clock = std::chrono::steady_clock;
+
+        struct Scope
+        {
+            bool IsRoot() const { return parentKey == 0; }
+
+            uint64_t key;
+            uint64_t parentKey;
+
+            Clock::time_point cpuBegin;
+            Clock::time_point cpuEnd;
+
+            uint32_t color;
+
+            char name[64];
+        };
+
+        struct QueryResult
+        {
+            uint64_t timestamp;
+            uint64_t availability;
+        };
 
     private:
-        vkn::Device* m_pDevice = nullptr;
+        Profiler() = default;
 
-        vkn::CmdPool m_cmdPool;
-        vkn::CmdBuffer* m_pCmdBuffer;
+        void ResolvePendingFrame();
 
-        TracyVkCtx m_context = nullptr;
+    private:
+        vkn::CmdPool m_tracyCmdPool;
+        vkn::CmdBuffer* m_pTracyCmdBuffer = nullptr;
+        TracyVkCtx m_tracyCtx = nullptr;
+
+        vkn::QueryPool m_queryPool;
+
+        vkn::CmdBuffer* m_pFrameCmdBuffer = nullptr;
+
+        std::vector<Scope> m_scopes;
+        std::vector<uint32_t> m_openScopeIndices;
+        std::vector<QueryResult> m_queryResults;
+        std::vector<ScopeSample> m_scopeSamples;
+
+        PassStats m_passStats;
+
+        Clock::time_point m_lastFrameBeginTime = {};
+
+        uint64_t m_timestampMask = 0; // 0 if the queue doesn't support timestamps
+        float m_timestampPeriodNs = 0.f;
+
+        uint32_t m_frameDroppedScopeCount = 0;
+
+        bool m_hasPendingFrame = false;
     };
 
 
@@ -62,6 +197,7 @@ namespace eng
 
     private:
         vkn::CmdBuffer& m_cmdBuf;
+        bool m_isTimed = false;
     };
 
 
@@ -94,8 +230,8 @@ namespace eng
 #define TM_CPU_MARKER_VAR    TracyConcat(_cpuMarker,TracyLine)
 #define TM_GPU_MARKER_VAR    TracyConcat(_gpuMarker,TracyLine)
 
-#define TM_GPU_PROFILER      eng::GpuProfiler::Instance()
-#define TM_GPU_TRACY_CTX     TM_GPU_PROFILER.GetTracyCtx()
+#define TM_PROFILER          eng::Profiler::Instance()
+#define TM_GPU_TRACY_CTX     TM_PROFILER.GetTracyCtx()
 
 
 #pragma region CPU MARKERS
@@ -174,7 +310,8 @@ namespace eng
 #define TM_GPU_MARKER_FMT(CMD_BUFFER, FMT, ...)             TM_GPU_MARKER_N_FMT(CMD_BUFFER, TM_GPU_MARKER_VAR, FMT, __VA_ARGS__)
 #define TM_GPU_MARKER_C_FMT(CMD_BUFFER, COLOR, FMT, ...)    TM_GPU_MARKER_NC_FMT(CMD_BUFFER, TM_GPU_MARKER_VAR, COLOR, FMT, __VA_ARGS__)
 
-#define TM_GPU_COLLECT_STATS(CMD_BUFFER) TM_GPU_PROFILER.CollectCmdStats(CMD_BUFFER)
+#define TM_PROFILER_BEGIN_FRAME(CMD_BUFFER) TM_PROFILER.BeginFrame(CMD_BUFFER)
+#define TM_PROFILER_END_FRAME(CMD_BUFFER)   TM_PROFILER.EndFrame(CMD_BUFFER)
 #pragma endregion GPU MARKERS
 #else
 #pragma region CPU MARKERS
@@ -222,6 +359,7 @@ namespace eng
 #define TM_GPU_MARKER_FMT(CMD_BUFFER, FMT, ...)
 #define TM_GPU_MARKER_C_FMT(CMD_BUFFER, COLOR, FMT, ...)
 
-#define TM_GPU_COLLECT_STATS(CMD_BUFFER)
+#define TM_PROFILER_BEGIN_FRAME(CMD_BUFFER)
+#define TM_PROFILER_END_FRAME(CMD_BUFFER)
 #pragma endregion GPU MARKERS
 #endif
