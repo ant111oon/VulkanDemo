@@ -3,6 +3,7 @@
 
 #include "common/common_geom.slang"
 #include "common/math/common_matr.slang"
+#include "common/math/oct_encoding.slang"
 
 
 void GBufferDebugVis(in uint instID, inout float4 albedo)
@@ -19,7 +20,7 @@ void GBufferDebugVis(in uint instID, inout float4 albedo)
 struct GPU_GBufferPsOutput
 {
     [[vk::location(0)]] float4 rt0;
-    [[vk::location(1)]] float4 rt1;
+    [[vk::location(1)]] float2 rt1;
     [[vk::location(2)]] float4 rt2;
     [[vk::location(3)]] float4 rt3;
 };
@@ -47,7 +48,7 @@ GPU_GBufferPsOutput main(GPU_GBufferVsOutput input, bool isFrontFace : SV_IsFron
     GBufferDebugVis(input.flatData.instID, mtl.albedo);
 
     result.rt0 = mtl.albedo;
-    result.rt1 = float4(wnorm, 0.f);
+    result.rt1 = EncodeOct(wnorm);
     result.rt2 = float4(mtl.metalness, mtl.roughness, mtl.ao, 0.f);
     result.rt3 = float4(mtl.emissive, 0.f);
 

@@ -2682,7 +2682,7 @@ static void CreateGBufferRTs()
     vkn::Texture& gbuffRT0 = s_gbufferRTs[0];
     vkn::TextureView& gbuffRT0View = s_gbufferRTViews[0];
 
-    rtCreateInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rtCreateInfo.format = VK_FORMAT_R8G8B8A8_SRGB;
     rtCreateInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
     gbuffRT0.Create(rtCreateInfo).SetDebugName("COMMON_GBUFFER_0");
@@ -2692,7 +2692,7 @@ static void CreateGBufferRTs()
     vkn::Texture& gbuffRT1 = s_gbufferRTs[1];
     vkn::TextureView& gbuffRT1View = s_gbufferRTViews[1];
 
-    rtCreateInfo.format = VK_FORMAT_R16G16B16A16_SNORM;
+    rtCreateInfo.format = VK_FORMAT_R16G16_SFLOAT;
     rtCreateInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
     gbuffRT1.Create(rtCreateInfo).SetDebugName("COMMON_GBUFFER_1");
@@ -2712,7 +2712,7 @@ static void CreateGBufferRTs()
     vkn::Texture& gbuffRT3 = s_gbufferRTs[3];
     vkn::TextureView& gbuffRT3View = s_gbufferRTViews[3];
 
-    rtCreateInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rtCreateInfo.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     rtCreateInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
     gbuffRT3.Create(rtCreateInfo).SetDebugName("COMMON_GBUFFER_3");
@@ -5692,9 +5692,9 @@ static void LoadSceneMaterialData(const gltf::Asset& asset)
             }
         }
 
-        mtl.emissiveMult.x = material.emissiveFactor.x();
-        mtl.emissiveMult.y = material.emissiveFactor.y();
-        mtl.emissiveMult.z = material.emissiveFactor.z();
+        mtl.emissiveMult.x = material.emissiveFactor.x() * material.emissiveStrength;
+        mtl.emissiveMult.y = material.emissiveFactor.y() * material.emissiveStrength;
+        mtl.emissiveMult.z = material.emissiveFactor.z() * material.emissiveStrength;
         
         switch(material.alphaMode) {
             case gltf::AlphaMode::Opaque:
@@ -6179,6 +6179,7 @@ static void LoadScene(const fs::path& filepath)
     static constexpr gltf::Extensions requiredExtensions =
         gltf::Extensions::KHR_mesh_quantization |
         gltf::Extensions::KHR_materials_ior |
+        gltf::Extensions::KHR_materials_emissive_strength |
         gltf::Extensions::KHR_lights_punctual |
         gltf::Extensions::KHR_materials_transmission |
         gltf::Extensions::KHR_texture_transform |

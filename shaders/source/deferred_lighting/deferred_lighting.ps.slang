@@ -8,6 +8,7 @@
 
 #include "common/math/hash.slang"
 #include "common/math/common.slang"
+#include "common/math/oct_encoding.slang"
 
 #include "common/common_funcs.slang"
 
@@ -66,7 +67,7 @@ GPU_GBuffer SampleGBuffer(in int3 texCoord)
     GPU_GBuffer gbuffer = (GPU_GBuffer)0;
 
     gbuffer.albedo = LOAD_TEX(DEFERRED_LIGHTING_GBUFFER_0, texCoord).rgb;
-    gbuffer.normal = normalize(LOAD_TEX(DEFERRED_LIGHTING_GBUFFER_1, texCoord).xyz);
+    gbuffer.normal = DecodeOct(LOAD_TEX(DEFERRED_LIGHTING_GBUFFER_1, texCoord).xy);
     
     const float3 metRoughAo = LOAD_TEX(DEFERRED_LIGHTING_GBUFFER_2, texCoord).rgb;
 

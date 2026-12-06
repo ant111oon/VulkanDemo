@@ -4,6 +4,7 @@
 #include "common/system/sys_constants.slang"
 
 #include "common/math/common.slang"
+#include "common/math/oct_encoding.slang"
 #include "common/tonemapping.slang"
 #include "common/common_lighting_structs.slang"
 
@@ -43,7 +44,7 @@ void GBufferAlbedoView(out float4 color, in uint2 pixCoord)
 
 void GBufferNormalView(out float4 color, in uint2 pixCoord)
 {
-    const float3 normal = normalize(LOAD_TEX(DBG_RT_VIEW_GBUFFER_1, int3(pixCoord, 0)).xyz);
+    const float3 normal = DecodeOct(LOAD_TEX(DBG_RT_VIEW_GBUFFER_1, int3(pixCoord, 0)).xy);
 
     color = float4(normal, 1.f);
 }
