@@ -43,9 +43,12 @@ namespace eng
     }
 
 
-    void LogInternal(FILE* pStream, LogLevel level, std::string_view file, std::string_view function, uint32_t line, std::string_view system, std::string_view fmt, ...) noexcept
+    void LogInternal(FILE* pStream, LogLevel level, std::string_view file, std::string_view function, uint32_t line, std::string_view system, const char* fmt, ...) noexcept
     {
-        HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+        static std::mutex s_logMutex;
+        const std::scoped_lock lock(s_logMutex);
+
+        HANDLE hConsole = GetStdHandle(pStream == stderr ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
 
         const WORD logColor = LogLevelToColor(level);
 
@@ -58,15 +61,25 @@ namespace eng
         fprintf_s(pStream, "[%s]: ", system.data());
 
         va_list args;
-        va_start(args, fmt.data());
+        va_start(args, fmt);
+
+        #ifdef ENG_PROFILING_ENABLED
+            // vfprintf_s consumes args, the profiler message needs its own copy
+            va_list profilerArgs;
+            va_copy(profilerArgs, args);
+        #endif
+
             SetConsoleTextAttribute(hConsole, logColor);
-                vfprintf_s(pStream, fmt.data(), args);
+                vfprintf_s(pStream, fmt, args);
             SetConsoleTextAttribute(hConsole, OUTPUT_COLOR_DEFAULT);
+
+        va_end(args);
 
         #ifdef ENG_PROFILING_ENABLED
             char profilerMsgBuffer[2048] = {'\0'};
-            vsprintf_s(profilerMsgBuffer, fmt.data(), args);
-            
+            vsnprintf(profilerMsgBuffer, sizeof(profilerMsgBuffer), fmt, profilerArgs);
+            va_end(profilerArgs);
+
             switch (level) {
                 case LogLevel::TRACE:
                     TM_LOG_C(0xffffff, profilerMsgBuffer);
@@ -82,7 +95,6 @@ namespace eng
                     break;
             }
         #endif
-        va_end(args);
 
         fprintf_s(pStream, " (File: %s; Function: %s; Line: %u)\n", file.data(), function.data(), line);
     }

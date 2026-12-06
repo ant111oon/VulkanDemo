@@ -69,7 +69,7 @@ Descriptors use two sets per pipeline:
 ### Invariants to keep in sync when changing things
 - **`GPU_*` structs**: edit the C++ struct in `main.cpp` *and* its Slang twin in `shaders/include/common/`, then update the `static_assert`s.
 - **Bindings**: a pass's `*_DESCRIPTOR_SLOT` constants in `main.cpp`, its `Create*DescriptorSetLayout()`, and its `registers/*_registers.slang` must agree. The same goes for the common set (`COMMON_*_DESCRIPTOR_SLOT` vs `common_registers.slang`).
-- **Constants shared with shaders** (CS group sizes, `CSM_SPLIT_COUNT`, sampler IDs, enum values like `GPU_TonemapPreset`, `GPU_DbgRTViewType`) are duplicated in Slang and must match.
+- **Constants shared with shaders** (CS group sizes, `CSM_SPLIT_COUNT`, geometry stream vertex sizes `GEOM_STREAM_*_VERT_SIZE`, sampler IDs, enum values like `GPU_TonemapPreset`, `GPU_DbgRTViewType`) are duplicated in Slang and must match.
 - **Adding a pass**: add a `PassID` (+ debug name) and, if it needs a new layout, a `DescSetLayoutID` (+ debug name) → slot constants → layout/PSO-layout/PSO creation functions registered in `CreateDescriptorSetLayouts()` / `CreatePipelines()` → a `*_registers.slang` file plus the shader source(s) → a pass function called from `RenderScene()` with barriers and `TM_MARKER_C`/`TM_GPU_MARKER_C` → re-run CMake configure.
 - Push constant structs must stay ≤ 256 bytes (`static_assert` on `GPU_GeomCullPushConst`).
 

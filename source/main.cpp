@@ -330,6 +330,11 @@ enum GPU_GeomStreamID
     COMMON_GEOM_STREAM_COUNT
 };
 
+static constexpr uint32_t GEOM_STREAM_POSITION_VERT_SIZE = 8; // half3 + 16 bit padding
+static constexpr uint32_t GEOM_STREAM_NORMAL_VERT_SIZE   = 4; // snorm4x8, w unused
+static constexpr uint32_t GEOM_STREAM_UV_VERT_SIZE       = 4; // half2
+static constexpr uint32_t GEOM_STREAM_TANGENT_VERT_SIZE  = 4; // snorm4x8, w is the bitangent sign
+
 
 enum GPU_DbgRTViewType : uint32_t
 {
@@ -1510,7 +1515,7 @@ public:
 
     ComponentType GetComponentType() const { return m_type; }
     
-    size_t GetMemorySize() const { return m_width * m_height * m_channels * COMP_TYPE_SIZE_IN_BYTES[static_cast<size_t>(m_type)]; }
+    size_t GetMemorySize() const { return size_t(m_width) * size_t(m_height) * size_t(m_channels) * COMP_TYPE_SIZE_IN_BYTES[static_cast<size_t>(m_type)]; }
 
     bool IsLoaded() const { return m_pData != nullptr; }
 
@@ -2323,6 +2328,35 @@ static void ImmediateSubmitQueue(vkn::Queue& queue, Func func, Args&&... args)
 }
 
 
+template <typename Func>
+static void UploadViaStaging(const void* pData, size_t size, Func func)
+{
+    CORE_ASSERT_MSG(size <= s_commonStagingBuffer.GetMemorySize(), "Upload size %zu is greater than staging buffer size %zu", 
+        size, size_t(s_commonStagingBuffer.GetMemorySize()));
+
+    void* pStagingData = s_commonStagingBuffer.Map();
+    memcpy(pStagingData, pData, size);
+    s_commonStagingBuffer.Unmap();
+
+    ImmediateSubmitQueue(s_vkDevice.GetQueue(), func);
+}
+
+
+static void UploadBuffer(vkn::Buffer& dstBuffer, const void* pData, size_t size)
+{
+    const size_t maxChunkSize = s_commonStagingBuffer.GetMemorySize();
+
+    for (size_t dstOffset = 0; dstOffset < size; dstOffset += maxChunkSize) {
+        const size_t chunkSize = glm::min(maxChunkSize, size - dstOffset);
+        const void* pChunkData = static_cast<const uint8_t*>(pData) + dstOffset;
+
+        UploadViaStaging(pChunkData, chunkSize, [&](vkn::CmdBuffer& cmdBuffer) {
+            cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, dstBuffer, chunkSize, 0, dstOffset);
+        });
+    }
+}
+
+
 static void InitWindow()
 {
     eng::WindowInitInfo wndInitInfo = {};
@@ -3041,17 +3075,39 @@ static void GenerateTextureMipmaps(vkn::CmdBuffer& cmdBuffer, vkn::Texture& text
 }
 
 
-static void CreateSkybox(std::span<fs::path> faceDataPaths)
+using SkyboxFacesLoadData = std::array<TextureLoadData, CUBEMAP_FACE_COUNT>;
+
+static SkyboxFacesLoadData LoadSkyboxFaces(std::span<const fs::path> faceDataPaths)
 {
+    TM_MARKER_C(0x8b008b, "LoadSkyboxFaces");
+
     eng::Timer timer;
 
     CORE_ASSERT(faceDataPaths.size() == CUBEMAP_FACE_COUNT);
 
-    std::array<TextureLoadData, CUBEMAP_FACE_COUNT> faceLoadDatas = {};
-    for (size_t i = 0; i < faceDataPaths.size(); ++i) {
-        faceLoadDatas[i].Load(faceDataPaths[i], false);
-        CORE_ASSERT_MSG(faceLoadDatas[i].IsLoaded(), "Skybox face \'%s\' data is not loaded", faceLoadDatas[i].GetName());
-    }
+    SkyboxFacesLoadData faceLoadDatas = {};
+
+    std::transform(std::execution::par, faceDataPaths.begin(), faceDataPaths.end(), faceLoadDatas.begin(), [](const fs::path& path) {
+        TextureLoadData faceData = {};
+        faceData.Load(path, false);
+        faceData.SetName(path.filename().string());
+
+        CORE_ASSERT_MSG(faceData.IsLoaded(), "Skybox face \'%s\' data is not loaded", path.string().c_str());
+
+        return faceData;
+    });
+
+    CORE_LOG_INFO("Skybox faces loading finished: %f ms", timer.End().GetDuration<float, std::milli>());
+
+    return faceLoadDatas;
+}
+
+
+static void CreateSkybox(const SkyboxFacesLoadData& faceLoadDatas)
+{
+    TM_MARKER_C(0x8b008b, "CreateSkybox");
+
+    eng::Timer timer;
 
     const uint32_t faceWidth = faceLoadDatas[0].GetWidth();
     const uint32_t faceHeight = faceLoadDatas[0].GetHeight();
@@ -3061,7 +3117,7 @@ static void CreateSkybox(std::span<fs::path> faceDataPaths)
 #ifdef ENG_ASSERT_ENABLED
     for (const TextureLoadData& data : faceLoadDatas) {
         CORE_ASSERT_MSG(faceWidth == data.GetWidth(), "Skybox face \'%s\' width is not the same as others", data.GetName());
-        CORE_ASSERT_MSG(faceHeight == data.GetHeight(), "Skybox face \'%s\' width is not the same as others", data.GetName());
+        CORE_ASSERT_MSG(faceHeight == data.GetHeight(), "Skybox face \'%s\' height is not the same as others", data.GetName());
         CORE_ASSERT_MSG(format == data.GetFormat(), "Skybox face \'%s\' format is not the same as others", data.GetName());
         CORE_ASSERT_MSG(mipsCount == data.GetMipsCount(), "Skybox face \'%s\' mip count is not the same as others", data.GetName());
     }
@@ -3103,11 +3159,7 @@ static void CreateSkybox(std::span<fs::path> faceDataPaths)
     for (size_t i = 0; i < CUBEMAP_FACE_COUNT; ++i) {
         const TextureLoadData& loadData = faceLoadDatas[i];
 
-        void* pData = s_commonStagingBuffer.Map();
-        memcpy(pData, loadData.GetData(), loadData.GetMemorySize());
-        s_commonStagingBuffer.Unmap();
-
-        ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer) {
+        UploadViaStaging(loadData.GetData(), loadData.GetMemorySize(), [&](vkn::CmdBuffer& cmdBuffer) {
             cmdBuffer
                 .BeginBarrierList()
                     .AddTextureBarrier(
@@ -3144,12 +3196,12 @@ static void CreateSkybox(std::span<fs::path> faceDataPaths)
                     s_skyboxTexture, 
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 
                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 
-                    VK_ACCESS_2_SHADER_READ_BIT, 
+                    VK_ACCESS_2_SHADER_READ_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT)
             .Push();
     });
 
-    CORE_LOG_INFO("Skybox loading finished: %f ms", timer.End().GetDuration<float, std::milli>());
+    CORE_LOG_INFO("Skybox GPU upload finished: %f ms", timer.End().GetDuration<float, std::milli>());
 }
 
 
@@ -5202,7 +5254,17 @@ static std::vector<glm::float4> CalcMeshTangents(
 }
 
 
-static void LoadSceneMeshInstData(const gltf::Asset& asset, const gltf::Mesh& mesh, size_t primIdx)
+struct SceneMeshLoadData
+{
+    GPU_Mesh                 mesh = {};
+    std::vector<GPU_MeshLOD> lods;
+    std::vector<IndexType>   indices; // All LODs, mesh-local vertex indices
+
+    std::array<std::vector<uint32_t>, COMMON_GEOM_STREAM_COUNT> streams;
+};
+
+
+static SceneMeshLoadData LoadSceneMeshPrimitiveData(const gltf::Asset& asset, const gltf::Mesh& mesh, size_t primIdx)
 {
     TM_MARKER_C_FMT(0x8b008b, "Mesh_%s_InstDataLoading", mesh.name.c_str());
 
@@ -5277,13 +5339,8 @@ static void LoadSceneMeshInstData(const gltf::Asset& asset, const gltf::Mesh& me
         maxVert = glm::float3(aabbLCSMax.get<double>(0), aabbLCSMax.get<double>(1), aabbLCSMax.get<double>(2));
     }
 
-    const size_t currVertCount = s_cpuGeomStreamBuffers[COMMON_GEOM_STREAM_POSITION].size() / 2; // position is packed 2 x uint
-
-    GPU_Mesh cpuMesh = {};
-    
-    cpuMesh.firstVertex = currVertCount;
-    cpuMesh.vertexCount = positions.size();
-    cpuMesh.firstLOD = s_cpuMeshLODData.size();
+    SceneMeshLoadData result = {};
+    result.mesh.vertexCount = positions.size();
 
     {
         TM_MARKER_C_FMT(0x8b008b, "Mesh_%s_LODGeneration", mesh.name.c_str());
@@ -5293,16 +5350,16 @@ static void LoadSceneMeshInstData(const gltf::Asset& asset, const gltf::Mesh& me
 
         for (size_t i = 0; i < GEOM_MAX_LOD_COUNT; ++i) {
             GPU_MeshLOD lod = {};
-            lod.firstIndex = s_cpuGeomIndexBuffer.size();
+            lod.firstIndex = result.indices.size();
             lod.indexCount = currLodIndices.size();
 
             CORE_LOG_TRACE("Mesh %s LOD %zu: index count: %u", mesh.name.c_str(), i, lod.indexCount);
-            
-            s_cpuMeshLODData.emplace_back(lod);
-    
-            ++cpuMesh.lodCount;
-            
-            s_cpuGeomIndexBuffer.insert(s_cpuGeomIndexBuffer.end(), currLodIndices.begin(), currLodIndices.end());
+
+            result.lods.emplace_back(lod);
+
+            ++result.mesh.lodCount;
+
+            result.indices.insert(result.indices.end(), currLodIndices.begin(), currLodIndices.end());
     
             const size_t nextLodIndexCountTarget = (size_t)(((float)currLodIndices.size() * LOD_SIMPLIFICATION_COEF) + 2) / 3 * 3;
 
@@ -5344,39 +5401,65 @@ static void LoadSceneMeshInstData(const gltf::Asset& asset, const gltf::Mesh& me
         }
     }
 
-    cpuMesh.PackAABB_LCS(minVert, maxVert + M3D_EPS);
+    result.mesh.PackAABB_LCS(minVert, maxVert + M3D_EPS);
 
-    s_cpuMeshData.emplace_back(cpuMesh);
+    static_assert(GEOM_STREAM_POSITION_VERT_SIZE == 2 * sizeof(uint32_t));
+    static_assert(GEOM_STREAM_NORMAL_VERT_SIZE   == sizeof(uint32_t));
+    static_assert(GEOM_STREAM_UV_VERT_SIZE       == sizeof(uint32_t));
+    static_assert(GEOM_STREAM_TANGENT_VERT_SIZE  == sizeof(uint32_t));
 
-    static constexpr size_t POS_SIZE_UI = 2;
-    
-    std::vector<uint32_t>& posStream = s_cpuGeomStreamBuffers[COMMON_GEOM_STREAM_POSITION];
-    posStream.reserve(posStream.size() + positions.size() * POS_SIZE_UI);
+    std::vector<uint32_t>& posStream = result.streams[COMMON_GEOM_STREAM_POSITION];
+    posStream.reserve(positions.size() * GEOM_STREAM_POSITION_VERT_SIZE / sizeof(uint32_t));
 
     for (const glm::float3& pos : positions) {
         posStream.emplace_back(glm::packHalf2x16(glm::float2(pos.x, pos.y)));
         posStream.emplace_back(glm::packHalf2x16(glm::float2(pos.z, 0.f)));
     }
 
-    std::vector<uint32_t>& normStream = s_cpuGeomStreamBuffers[COMMON_GEOM_STREAM_NORMAL];
-    normStream.reserve(normStream.size() + normals.size());
+    std::vector<uint32_t>& normStream = result.streams[COMMON_GEOM_STREAM_NORMAL];
+    normStream.reserve(normals.size() * GEOM_STREAM_NORMAL_VERT_SIZE / sizeof(uint32_t));
 
     for (const glm::float3& normal : normals) {
         normStream.emplace_back(glm::packSnorm4x8(glm::float4(normal.x, normal.y, normal.z, 0.f)));
     }
 
-    std::vector<uint32_t>& uvStream = s_cpuGeomStreamBuffers[COMMON_GEOM_STREAM_UV];
-    uvStream.reserve(uvStream.size() + uvs.size());
+    std::vector<uint32_t>& uvStream = result.streams[COMMON_GEOM_STREAM_UV];
+    uvStream.reserve(uvs.size() * GEOM_STREAM_UV_VERT_SIZE / sizeof(uint32_t));
 
     for (const glm::float2& uv : uvs) {
         uvStream.emplace_back(glm::packHalf2x16(uv));
     }
 
-    std::vector<uint32_t>& tangStream = s_cpuGeomStreamBuffers[COMMON_GEOM_STREAM_TANGENT];
-    tangStream.reserve(tangStream.size() + tangents.size());
+    std::vector<uint32_t>& tangStream = result.streams[COMMON_GEOM_STREAM_TANGENT];
+    tangStream.reserve(tangents.size() * GEOM_STREAM_TANGENT_VERT_SIZE / sizeof(uint32_t));
 
     for (const glm::float4& tang : tangents) {
         tangStream.emplace_back(glm::packSnorm4x8(glm::float4(tang.x, tang.y, tang.z, tang.w > 0.f ? 1.f : -1.f)));
+    }
+
+    return result;
+}
+
+
+static void AppendSceneMeshData(const SceneMeshLoadData& data)
+{
+    GPU_Mesh mesh = data.mesh;
+    mesh.firstVertex = s_cpuGeomStreamBuffers[COMMON_GEOM_STREAM_POSITION].size() * sizeof(uint32_t) / GEOM_STREAM_POSITION_VERT_SIZE;
+    mesh.firstLOD = s_cpuMeshLODData.size();
+
+    const size_t firstIndex = s_cpuGeomIndexBuffer.size();
+
+    for (GPU_MeshLOD lod : data.lods) {
+        lod.firstIndex += firstIndex;
+        s_cpuMeshLODData.emplace_back(lod);
+    }
+
+    s_cpuGeomIndexBuffer.insert(s_cpuGeomIndexBuffer.end(), data.indices.begin(), data.indices.end());
+
+    s_cpuMeshData.emplace_back(mesh);
+
+    for (size_t i = 0; i < COMMON_GEOM_STREAM_COUNT; ++i) {
+        s_cpuGeomStreamBuffers[i].insert(s_cpuGeomStreamBuffers[i].end(), data.streams[i].begin(), data.streams[i].end());
     }
 }
 
@@ -5387,10 +5470,23 @@ static void LoadSceneMeshData(const gltf::Asset& asset)
 
     eng::Timer timer;
 
+    std::vector<std::pair<const gltf::Mesh*, size_t>> primitives;
+
     for (const gltf::Mesh& mesh : asset.meshes) {
         for (size_t primIdx = 0; primIdx < mesh.primitives.size(); ++primIdx) {
-            LoadSceneMeshInstData(asset, mesh, primIdx);
+            primitives.emplace_back(&mesh, primIdx);
         }
+    }
+
+    std::vector<SceneMeshLoadData> meshLoadData(primitives.size());
+
+    std::transform(std::execution::par, primitives.begin(), primitives.end(), meshLoadData.begin(), [&](const auto& primitive) {
+        return LoadSceneMeshPrimitiveData(asset, *primitive.first, primitive.second);
+    });
+
+    for (SceneMeshLoadData& data : meshLoadData) {
+        AppendSceneMeshData(data);
+        data = {};
     }
 
     CORE_LOG_INFO("FastGLTF: Mesh loading finished: %f ms", timer.End().GetDuration<float, std::milli>());
@@ -5638,10 +5734,9 @@ static void LoadSceneTexturesData(const gltf::Asset& asset, const fs::path& dirP
 
     const uint32_t texCount = glm::min((uint32_t)asset.images.size(), COMMON_MATERIAL_TEXTURES_COUNT);
 
-    s_cpuMatTexLoadData.reserve(texCount);
-    s_cpuMatTexLoadData.clear();
+    auto LoadTexture = [&](size_t i) -> TextureLoadData {
+        TM_MARKER_C_FMT(0x8b008b, "Texture_%zu", i);
 
-    for (size_t i = 0; i < texCount; ++i) {
         const gltf::Image& image = asset.images[i];
 
         TextureLoadData texData = {};
@@ -5697,11 +5792,17 @@ static void LoadSceneTexturesData(const gltf::Asset& asset, const fs::path& dirP
 
         texData.SetName(image.name);
 
-        s_cpuMatTexLoadData.emplace_back(std::move(texData));
-    }
+        return texData;
+    };
+
+    s_cpuMatTexLoadData.clear();
+    s_cpuMatTexLoadData.resize(texCount);
+
+    const auto texIndices = std::views::iota(size_t(0), size_t(texCount));
+    std::transform(std::execution::par, texIndices.begin(), texIndices.end(), s_cpuMatTexLoadData.begin(), LoadTexture);
 
     auto InvalidateIfNotLoaded = [](GPU_GeomMatTex& tex) {
-        if (tex.ID != GPU_GeomMatTex::INVALID_TEX_ID && !s_cpuMatTexLoadData[tex.ID].IsLoaded()) {
+        if (tex.ID != GPU_GeomMatTex::INVALID_TEX_ID && (tex.ID >= s_cpuMatTexLoadData.size() || !s_cpuMatTexLoadData[tex.ID].IsLoaded())) {
             tex.ID = GPU_GeomMatTex::INVALID_TEX_ID;
         }
     };
@@ -5822,16 +5923,6 @@ static void LoadSceneInstData(const gltf::Asset& asset)
 static void UploadGPUGeomStream(GPU_GeomStreamID ID)
 {
     const size_t gpuStreamSize = s_cpuGeomStreamBuffers[ID].size() * sizeof(uint32_t);
-    CORE_ASSERT_MSG(gpuStreamSize <= s_commonStagingBuffer.GetMemorySize(), 
-        "Geom stream %s size %.2f MB is greater than staging buffer size %.2f MB",
-        COMMON_GEOM_STREAM_DBG_NAMES[ID],
-        float(gpuStreamSize) / 1024.f / 1024.f,
-        float(s_commonStagingBuffer.GetMemorySize()) / 1024.f / 1024.f
-    );
-
-    void* pDataGPU = s_commonStagingBuffer.Map();
-    memcpy(pDataGPU, s_cpuGeomStreamBuffers[ID].data(), gpuStreamSize);
-    s_commonStagingBuffer.Unmap();
 
     vkn::AllocationInfo streamBufAllocInfo = {};
     streamBufAllocInfo.flags = VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
@@ -5841,9 +5932,7 @@ static void UploadGPUGeomStream(GPU_GeomStreamID ID)
         .Create(&s_vkDevice, gpuStreamSize, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, streamBufAllocInfo)
         .SetDebugName("COMMON_GEOM_STREAM_%s", COMMON_GEOM_STREAM_DBG_NAMES[ID]);
 
-    ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer){
-        cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, s_geomStreamBuffers[ID], gpuStreamSize); 
-    });
+    UploadBuffer(s_geomStreamBuffers[ID], s_cpuGeomStreamBuffers[ID].data(), gpuStreamSize);
 }
 
 
@@ -5858,11 +5947,6 @@ static void UploadGPUMeshData()
     }
 
     const size_t gpuIndexBufferSize = s_cpuGeomIndexBuffer.size() * sizeof(IndexType);
-    CORE_ASSERT(gpuIndexBufferSize <= s_commonStagingBuffer.GetMemorySize());
-
-    void* pIndexBufferData = s_commonStagingBuffer.Map();
-    memcpy(pIndexBufferData, s_cpuGeomIndexBuffer.data(), gpuIndexBufferSize);
-    s_commonStagingBuffer.Unmap();
 
     vkn::AllocationInfo idxBufAllocInfo = {};
     idxBufAllocInfo.flags = VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
@@ -5872,41 +5956,21 @@ static void UploadGPUMeshData()
         .Create(&s_vkDevice, gpuIndexBufferSize, VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT, idxBufAllocInfo)
         .SetDebugName("COMMON_IB");
 
-    ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer){
-        cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, s_geomIndexBuffer, gpuIndexBufferSize);    
-    });
+    UploadBuffer(s_geomIndexBuffer, s_cpuGeomIndexBuffer.data(), gpuIndexBufferSize);
 
-    
+
     s_commonMeshBuffer
         .CreateStorageBuffer<GPU_Mesh>(&s_vkDevice, s_cpuMeshData.size(), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT)
         .SetDebugName("COMMON_MESH_BUFFER");
 
-    const size_t meshDataBufferSize = s_commonMeshBuffer.GetMemorySize();
-    CORE_ASSERT(meshDataBufferSize <= s_commonStagingBuffer.GetMemorySize());
-
-    void* pMeshBufferData = s_commonStagingBuffer.Map();
-    memcpy(pMeshBufferData, s_cpuMeshData.data(), meshDataBufferSize);
-    s_commonStagingBuffer.Unmap();
-
-    ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer){
-        cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, s_commonMeshBuffer, meshDataBufferSize);
-    });
+    UploadBuffer(s_commonMeshBuffer, s_cpuMeshData.data(), s_cpuMeshData.size() * sizeof(GPU_Mesh));
 
 
     s_commonMeshLODBuffer
         .CreateStorageBuffer<GPU_MeshLOD>(&s_vkDevice, s_cpuMeshLODData.size(), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT)
         .SetDebugName("COMMON_MESH_LOD_BUFFER");
 
-    const size_t meshLODDataBufferSize = s_commonMeshLODBuffer.GetMemorySize();
-    CORE_ASSERT(meshLODDataBufferSize <= s_commonStagingBuffer.GetMemorySize());
-
-    void* pMeshLODBufferData = s_commonStagingBuffer.Map();
-    memcpy(pMeshLODBufferData, s_cpuMeshLODData.data(), meshLODDataBufferSize);
-    s_commonStagingBuffer.Unmap();
-
-    ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer){
-        cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, s_commonMeshLODBuffer, meshLODDataBufferSize);
-    });
+    UploadBuffer(s_commonMeshLODBuffer, s_cpuMeshLODData.data(), s_cpuMeshLODData.size() * sizeof(GPU_MeshLOD));
 
     CORE_LOG_INFO("FastGLTF: Mesh data GPU upload finished: %f ms", timer.End().GetDuration<float, std::milli>());
 }
@@ -5971,14 +6035,6 @@ static void UploadGPUGeomMatTexData()
             continue;
         }
 
-        const size_t texSizeInBytes = texData.GetMemorySize();
-
-        CORE_ASSERT(texSizeInBytes <= s_commonStagingBuffer.GetMemorySize());
-
-        void* pImageData = s_commonStagingBuffer.Map();
-        memcpy(pImageData, texData.GetData(), texSizeInBytes);
-        s_commonStagingBuffer.Unmap();
-
         vkn::AllocationInfo imageAllocInfo = {};
         imageAllocInfo.flags = VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
         imageAllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -6015,18 +6071,18 @@ static void UploadGPUGeomMatTexData()
 
         sceneImageView.Create(sceneImage, mapping, subresourceRange).SetDebugName("COMMON_MTL_TEXTURE_VIEW_%zu", textureIdx);
 
-        ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer) {
+        UploadViaStaging(texData.GetData(), texData.GetMemorySize(), [&](vkn::CmdBuffer& cmdBuffer) {
             vkn::Texture& texture = s_commonMaterialTextures[textureIdx];
 
             cmdBuffer
                 .BeginBarrierList()
                     .AddTextureBarrier(
-                        texture, 
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 
-                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, 
-                        VK_ACCESS_2_TRANSFER_WRITE_BIT, 
-                        VK_IMAGE_ASPECT_COLOR_BIT, 
-                        0, 
+                        texture,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT,
+                        0,
                         1)
                 .Push();
 
@@ -6067,16 +6123,7 @@ static void UploadGPUMaterialData()
         .CreateStorageBuffer<GPU_GeomMaterial>(&s_vkDevice, s_cpuMaterialData.size(), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT)
         .SetDebugName("COMMON_MATERIAL_DATA");
 
-    const size_t mtlDataBufferSize = s_commonMaterialBuffer.GetMemorySize();
-    CORE_ASSERT(mtlDataBufferSize <= s_commonStagingBuffer.GetMemorySize());
-
-    void* pData = s_commonStagingBuffer.Map();
-    memcpy(pData, s_cpuMaterialData.data(), mtlDataBufferSize);
-    s_commonStagingBuffer.Unmap();
-
-    ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer) {
-        cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, s_commonMaterialBuffer, mtlDataBufferSize);
-    });
+    UploadBuffer(s_commonMaterialBuffer, s_cpuMaterialData.data(), s_cpuMaterialData.size() * sizeof(GPU_GeomMaterial));
 
     CORE_LOG_INFO("FastGLTF: Material data GPU upload finished: %f ms", timer.End().GetDuration<float, std::milli>());
 }
@@ -6092,16 +6139,7 @@ static void UploadGPUInstData()
         .CreateStorageBuffer<GPU_GeomInst>(&s_vkDevice, s_cpuInstData.size(), VK_BUFFER_USAGE_2_TRANSFER_DST_BIT)
         .SetDebugName("COMMON_INSTANCE_BUFFER");
 
-    const size_t instBufferSize = s_commonInstBuffer.GetMemorySize();
-    CORE_ASSERT(instBufferSize <= s_commonStagingBuffer.GetMemorySize());
-
-    void* pData = s_commonStagingBuffer.Map();
-    memcpy(pData, s_cpuInstData.data(), instBufferSize);
-    s_commonStagingBuffer.Unmap();
-
-    ImmediateSubmitQueue(s_vkDevice.GetQueue(), [&](vkn::CmdBuffer& cmdBuffer){
-        cmdBuffer.CmdCopyBuffer(s_commonStagingBuffer, s_commonInstBuffer, instBufferSize);
-    });
+    UploadBuffer(s_commonInstBuffer, s_cpuInstData.data(), s_cpuInstData.size() * sizeof(GPU_GeomInst));
 
     CORE_LOG_INFO("FastGLTF: Instance data GPU upload finished: %f ms", timer.End().GetDuration<float, std::milli>());
 }
@@ -6109,11 +6147,17 @@ static void UploadGPUInstData()
 
 static void UploadGPUResources()
 {
+    TM_MARKER_C(0x8b008b, "UploadGPUResources");
+
+    eng::Timer timer;
+
     UploadGPUMeshData();
     UploadGPUInstData();
     UploadGPUGeomMatSamplerData();
     UploadGPUGeomMatTexData();
     UploadGPUMaterialData();
+
+    CORE_LOG_INFO("GPU resources upload finished: %f ms", timer.End().GetDuration<float, std::milli>());
 }
 
 
@@ -9450,14 +9494,29 @@ void ProcessFrame()
 
 int main(int argc, char* argv[])
 {
+    eng::Timer startupTimer;
+
     InitWindow();
 
-    LoadScene(argc > 1 ? argv[1] : "../assets/LightSponza/Sponza.gltf");
-    // LoadScene(argc > 1 ? argv[1] : "../assets/Dragon/Dragon.gltf");
-    // LoadScene(argc > 1 ? argv[1] : "../assets/GPUOcclusionTest/Occlusion.gltf");
-    // LoadScene(argc > 1 ? argv[1] : "../assets/ShadowTest/ShadowTest.gltf");
+    const fs::path scenePath = argc > 1 ? fs::path(argv[1]) : fs::path("../assets/LightSponza/Sponza.gltf");
+    // const fs::path scenePath = argc > 1 ? fs::path(argv[1]) : fs::path("../assets/IntelSponza/Sponza.gltf");
+    // const fs::path scenePath = argc > 1 ? fs::path(argv[1]) : fs::path("../assets/Dragon/Dragon.gltf");
+    // const fs::path scenePath = argc > 1 ? fs::path(argv[1]) : fs::path("../assets/GPUOcclusionTest/Occlusion.gltf");
+    // const fs::path scenePath = argc > 1 ? fs::path(argv[1]) : fs::path("../assets/ShadowTest/ShadowTest.gltf");
 
-    CreateVkInstance();    
+    const std::array skyBoxFaceFilepaths = {
+        fs::path("../assets/SkyboxTextures/1024/px.hdr"),
+        fs::path("../assets/SkyboxTextures/1024/nx.hdr"),
+        fs::path("../assets/SkyboxTextures/1024/py.hdr"),
+        fs::path("../assets/SkyboxTextures/1024/ny.hdr"),
+        fs::path("../assets/SkyboxTextures/1024/pz.hdr"),
+        fs::path("../assets/SkyboxTextures/1024/nz.hdr"),
+    };
+
+    std::future<void> sceneLoading = std::async(std::launch::async, LoadScene, scenePath);
+    std::future<SkyboxFacesLoadData> skyboxLoading = std::async(std::launch::async, LoadSkyboxFaces, std::span<const fs::path>(skyBoxFaceFilepaths));
+
+    CreateVkInstance();
     CreateVkSurface();    
     CreateVkPhysAndLogicalDevices();
 
@@ -9480,21 +9539,19 @@ int main(int argc, char* argv[])
     CreateCommonSamplers();
     CreateCommonSMSamplers();
     CreateCommonConstBuffers();
-    CreateCamerasData();
     CreateLightingCommonData();
     CreateDbgDrawResources();
     CreateDescriptors();
     CreatePipelines();
 
-    std::array skyBoxFaceFilepaths = {
-        fs::path("../assets/SkyboxTextures/1024/px.hdr"),
-        fs::path("../assets/SkyboxTextures/1024/nx.hdr"),
-        fs::path("../assets/SkyboxTextures/1024/py.hdr"),
-        fs::path("../assets/SkyboxTextures/1024/ny.hdr"),
-        fs::path("../assets/SkyboxTextures/1024/pz.hdr"),
-        fs::path("../assets/SkyboxTextures/1024/nz.hdr"),
-    };
-    CreateSkybox(skyBoxFaceFilepaths);
+    {
+        TM_MARKER_C(0x8b008b, "WaitForSceneLoading");
+        sceneLoading.get();
+    }
+
+    CreateCamerasData();
+
+    CreateSkybox(skyboxLoading.get());
 
     s_dbgUI.Create(*s_pWnd, s_vkDevice, s_colorRT8U.GetFormat());
 
@@ -9517,6 +9574,8 @@ int main(int argc, char* argv[])
     });
 
     s_cpuMatTexLoadData.clear();
+
+    CORE_LOG_INFO("Startup finished: %f ms", startupTimer.End().GetDuration<float, std::milli>());
 
     s_pWnd->SetVisible(true);
 

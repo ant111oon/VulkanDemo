@@ -20,12 +20,16 @@
 #include <filesystem>
 
 #include <algorithm>
+#include <execution>
+#include <ranges>
 #include <bit>
 
 #include <cstdarg>
 
 #include <chrono>
 #include <thread>
+#include <mutex>
+#include <future>
 
 #include "core/platform/platform.h"
 

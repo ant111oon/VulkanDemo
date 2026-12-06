@@ -17,13 +17,13 @@ namespace eng
     enum class LogLevel { TRACE, INFO, WARN, ERROR };
     
     
-    void LogInternal(FILE* pStream, LogLevel level, std::string_view file, std::string_view function, uint32_t line, std::string_view system, std::string_view fmt, ...) noexcept;
-    
-    
+    void LogInternal(FILE* pStream, LogLevel level, std::string_view file, std::string_view function, uint32_t line, std::string_view system, const char* fmt, ...) noexcept;
+
+
     template <typename... Args>
     inline void Log(FILE* pStream, LogLevel level, std::string_view file, std::string_view function, uint32_t line, std::string_view system, std::string_view fmt, Args&&... args) noexcept
     {
-        LogInternal(pStream, level, file, function, line, system, fmt, std::forward<Args>(args)...);
+        LogInternal(pStream, level, file, function, line, system, fmt.data(), std::forward<Args>(args)...);
     }
 }
 

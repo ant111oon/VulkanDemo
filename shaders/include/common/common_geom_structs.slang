@@ -42,6 +42,12 @@ enum GPU_GeomStreamID : uint
 };
 
 
+static const uint GEOM_STREAM_POSITION_VERT_SIZE = 8; // half3 + 16 bit padding
+static const uint GEOM_STREAM_NORMAL_VERT_SIZE   = 4; // snorm4x8, w unused
+static const uint GEOM_STREAM_UV_VERT_SIZE       = 4; // half2
+static const uint GEOM_STREAM_TANGENT_VERT_SIZE  = 4; // snorm4x8, w is the bitangent sign
+
+
 enum GPU_GeomMatType : uint
 {
     OPAQUE,
