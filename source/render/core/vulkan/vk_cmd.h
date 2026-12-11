@@ -296,6 +296,8 @@ namespace vkn
         CmdBuffer& CmdResetQueryPool(QueryPool& queryPool, uint32_t firstQuery, uint32_t queryCount);
         CmdBuffer& CmdResetQueryPool(QueryPool& queryPool);
         CmdBuffer& CmdWriteTimestamp(QueryPool& queryPool, VkPipelineStageFlags2 stage, uint32_t queryIndex);
+        CmdBuffer& CmdBeginQuery(QueryPool& queryPool, uint32_t queryIndex, VkQueryControlFlags flags = 0);
+        CmdBuffer& CmdEndQuery(QueryPool& queryPool, uint32_t queryIndex);
 
         CmdBuffer& CmdBeginRendering(const RenderInfo& info);
         CmdBuffer& CmdEndRendering();

@@ -55,6 +55,8 @@ namespace vkn
             return *this;
         }
 
+        Destroy();
+
         std::swap(m_descriptors, layout.m_descriptors);
         std::swap(m_size, layout.m_size);
         std::swap(m_state, layout.m_state);
@@ -310,6 +312,8 @@ namespace vkn
         if (this == &buffer) {
             return *this;
         }
+
+        Destroy();
 
         std::swap(m_buffer, buffer.m_buffer);
         std::swap(m_entries, buffer.m_entries);

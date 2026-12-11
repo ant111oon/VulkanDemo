@@ -2,6 +2,9 @@
 
 #include "vk_instance.h"
 
+#include <string_view>
+#include <vector>
+
 
 namespace vkn
 {
@@ -43,6 +46,8 @@ namespace vkn
         const VkPhysicalDeviceVulkan13Features& GetFeatures13() const;
         const VkPhysicalDeviceFeatures2& GetFeatures2() const;
 
+        bool IsExtensionSupported(std::string_view extensionName) const;
+
         const Instance& GetInstance() const;
         Instance& GetInstance();
 
@@ -64,5 +69,7 @@ namespace vkn
         VkPhysicalDeviceVulkan12Features m_features12 = {};
         VkPhysicalDeviceVulkan11Features m_features11 = {};
         VkPhysicalDeviceFeatures2 m_features2 = {};
+
+        std::vector<VkExtensionProperties> m_extensionProps;
     };
 }

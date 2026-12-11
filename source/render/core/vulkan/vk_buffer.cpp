@@ -36,9 +36,11 @@ namespace vkn
             return *this;
         }
 
-        std::swap(m_allocation, buffer.m_allocation);
-        std::swap(m_allocInfo, buffer.m_allocInfo);
-        
+        Destroy();
+
+        m_memory = std::move(buffer.m_memory);
+        m_memory.SetOwner(this);
+
         std::swap(m_size, buffer.m_size);
         std::swap(m_deviceAddress, buffer.m_deviceAddress);
 
@@ -48,7 +50,7 @@ namespace vkn
 
         Base::operator=(std::move(buffer));
 
-        return *this; 
+        return *this;
     }
 
 
@@ -84,19 +86,13 @@ namespace vkn
         ci.usage = info.usage | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT;
         ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; // TODO: fix
 
-        VmaAllocationCreateInfo allocCI = {};
-        allocCI.usage = info.pAllocInfo->usage;
-        allocCI.flags = info.pAllocInfo->flags;
-
-        Base::Create(info.pDevice, [this, &ci, &allocCI](VkBuffer& buffer) {
-            VK_CHECK(vmaCreateBuffer(Allocator::Inst().Get(), &ci, &allocCI, &buffer, &m_allocation, &m_allocInfo));
-            return buffer != VK_NULL_HANDLE && m_allocation != VK_NULL_HANDLE;
+        Base::Create(info.pDevice, [this, &ci, pAllocInfo = info.pAllocInfo](VkBuffer& buffer) {
+            m_memory = Allocator::Inst().AllocateBuffer(ci, *pAllocInfo, MemoryOwner{ this, MemoryOwner::Type::BUFFER }, buffer);
+            return buffer != VK_NULL_HANDLE && m_memory.IsAllocated();
         });
 
-        // vmaCreateBuffer automatically binds buffer and memory if VMA_ALLOCATION_CREATE_DONT_BIND_BIT is not provided
-
         VK_ASSERT_MSG(Get() != VK_NULL_HANDLE, "Failed to create Vulkan buffer");
-        VK_ASSERT_MSG(m_allocation != VK_NULL_HANDLE, "Failed to allocate Vulkan buffer memory");
+        VK_ASSERT_MSG(m_memory.IsAllocated(), "Failed to allocate Vulkan buffer memory");
 
         VkBufferDeviceAddressInfo addressInfo = {};
         addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
@@ -160,7 +156,6 @@ namespace vkn
 
         VK_ASSERT(!IsMapped());
 
-        m_allocInfo = {};
         m_size = 0;
         m_deviceAddress = 0;
 
@@ -168,12 +163,11 @@ namespace vkn
 
         m_state.reset();
 
-        Base::Destroy([this](VkBuffer& buffer) {
-            vmaDestroyBuffer(Allocator::Inst().Get(), buffer, m_allocation);
-            
-            m_allocation = VK_NULL_HANDLE;
-            buffer = VK_NULL_HANDLE;
+        Base::Destroy([vkDevice = GetDevice().Get()](VkBuffer& buffer) {
+            vkDestroyBuffer(vkDevice, buffer, nullptr);
         });
+        
+        m_memory.Free();
 
         return *this;
     }
@@ -187,13 +181,12 @@ namespace vkn
         VK_ASSERT(size <= m_size - offset);
 
         if (IsPersistentlyMapped()) {
-            return (void*)((uint8_t*)(m_allocInfo.pMappedData) + offset);
+            return (void*)((uint8_t*)(m_memory.GetMappedData()) + offset);
         }
-        
+
         VK_ASSERT(!IsMapped());
-    
-        void* pData = nullptr;
-        VK_CHECK(vmaMapMemory(Allocator::Inst().Get(), m_allocation, &pData));
+
+        void* pData = m_memory.Map();
 
         m_state.set(BIT_IS_MAPPED, pData != nullptr);
 
@@ -221,7 +214,7 @@ namespace vkn
 
         VK_ASSERT(IsMapped());
 
-        vmaUnmapMemory(Allocator::Inst().Get(), m_allocation);
+        m_memory.Unmap();
 
         m_state.set(BIT_IS_MAPPED, false);
 
@@ -229,17 +222,16 @@ namespace vkn
     }
 
 
-    VkDeviceMemory Buffer::GetMemory() const
-    {
-        VK_ASSERT(IsCreated());
-        return m_allocInfo.deviceMemory;
-    }
-
-
     VkDeviceAddress Buffer::GetDeviceAddress() const
     {
         VK_ASSERT(IsCreated());
         return m_deviceAddress;
+    }
+
+
+    const Memory& Buffer::GetMemory() const
+    {
+        return m_memory;
     }
 
 

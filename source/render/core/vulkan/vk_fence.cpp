@@ -35,6 +35,8 @@ namespace vkn
         if (this == &fence) {
             return *this;
         }
+
+        Destroy();
         
         Base::operator=(std::move(fence));
 

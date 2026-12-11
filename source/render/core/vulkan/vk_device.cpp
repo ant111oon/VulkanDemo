@@ -9,23 +9,14 @@
 
 namespace vkn
 {
-    static void CheckDeviceExtensionsSupport(VkPhysicalDevice vkPhysDevice, const std::span<const char* const> requiredExtensions)
+    static void CheckDeviceExtensionsSupport(const PhysicalDevice& physDevice, const std::span<const char* const> requiredExtensions)
     {
     #ifdef ENG_VK_DEBUG_UTILS_ENABLED
-        uint32_t vkDeviceExtensionsCount = 0;
-        VK_CHECK(vkEnumerateDeviceExtensionProperties(vkPhysDevice, nullptr, &vkDeviceExtensionsCount, nullptr));
-        std::vector<VkExtensionProperties> vkDeviceExtensionProps(vkDeviceExtensionsCount);
-        VK_CHECK(vkEnumerateDeviceExtensionProperties(vkPhysDevice, nullptr, &vkDeviceExtensionsCount, vkDeviceExtensionProps.data()));
-
         for (const char* pExtensionName : requiredExtensions) {
-            const auto reqLayerIt = std::find_if(vkDeviceExtensionProps.cbegin(), vkDeviceExtensionProps.cend(), [&](const VkExtensionProperties& props) {
-                return strcmp(pExtensionName, props.extensionName) == 0;
-            });
-            
-            VK_ASSERT_MSG(reqLayerIt != vkDeviceExtensionProps.cend(), "\'%s\' device extension is not supported", pExtensionName);
+            VK_ASSERT_MSG(physDevice.IsExtensionSupported(pExtensionName), "\'%s\' device extension is not supported", pExtensionName);
         }
     #else
-        (void)vkPhysDevice;
+        (void)physDevice;
         (void)requiredExtensions;
     #endif
     }
@@ -166,6 +157,8 @@ namespace vkn
             return *this;
         }
 
+        Destroy();
+
         std::swap(m_familyIndex, queue.m_familyIndex);
         std::swap(m_presentSemaphoreCache, queue.m_presentSemaphoreCache);
         std::swap(m_cmdBuffCache, queue.m_cmdBuffCache);
@@ -247,7 +240,7 @@ namespace vkn
             VK_ASSERT(info.pSurface->IsCreated());
         }
 
-        CheckDeviceExtensionsSupport(info.pPhysDevice->Get(), info.extensions);
+        CheckDeviceExtensionsSupport(*info.pPhysDevice, info.extensions);
 
         m_pPhysDevice = info.pPhysDevice;
 

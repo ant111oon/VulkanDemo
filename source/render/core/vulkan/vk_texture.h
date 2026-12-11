@@ -24,6 +24,8 @@ namespace vkn
 
     class TextureView final : public DeviceResource<VkImageView>
     {
+        friend class Texture;
+
     public:
         struct SubresourceRange
         {
@@ -68,7 +70,14 @@ namespace vkn
     private:
         using Base = DeviceResource<VkImageView>;
 
+        void LinkToOwner(const Texture* pOwner) noexcept;
+        void UnlinkFromOwner() noexcept;
+
+    private:
         const Texture* m_pOwner = nullptr;
+
+        TextureView* m_pPrevSibling = nullptr;
+        TextureView* m_pNextSibling = nullptr;
 
         VkImageViewType m_type = {};
         VkFormat m_format = {};
@@ -99,6 +108,7 @@ namespace vkn
     {
         friend class CmdBuffer;
         friend class DescriptorBuffer;
+        friend class TextureView;
 
         struct AccessState;
 
@@ -126,7 +136,7 @@ namespace vkn
         bool IsStencil() const;
         bool IsDepthStencil() const;
 
-        VkDeviceMemory GetMemory() const;
+        const Memory& GetMemory() const;
         VkDeviceSize GetMemorySize() const;
 
         VkImageType GetType() const;
@@ -145,12 +155,18 @@ namespace vkn
         
     private:
         TextureAccessTracker& GetAccessTracker();
-        
+
+        void AdoptViews(Texture& other) noexcept;
+        void DetachViews() noexcept;
+
     private:
         using Base = DeviceResource<VkImage>;
-        
-        VmaAllocation     m_allocation = VK_NULL_HANDLE;
-        VmaAllocationInfo m_allocInfo = {};
+
+        // Head of the intrusive list of views created from this texture object (see TextureView::m_pPrevSibling).
+        // Mutable: views reference their owner as const, and the list is bookkeeping, not texture state
+        mutable TextureView* m_pFirstView = nullptr;
+
+        Memory m_memory;
 
         VkImageType m_type = {};
         VkExtent3D m_extent = {};

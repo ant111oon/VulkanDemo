@@ -23,6 +23,20 @@
 
 namespace eng
 {
+    enum PipelineStatID : uint32_t
+    {
+        PIPELINE_STAT_IA_PRIMITIVES,
+        PIPELINE_STAT_VS_INVOCATIONS,
+        PIPELINE_STAT_CLIPPING_PRIMITIVES,
+        PIPELINE_STAT_FS_INVOCATIONS,
+        PIPELINE_STAT_CS_INVOCATIONS,
+
+        PIPELINE_STAT_COUNT,
+    };
+
+    using PipelineStats = std::array<uint64_t, PIPELINE_STAT_COUNT>;
+
+
     struct ScopeSample
     {
         bool IsRoot() const { return parentKey == 0; }
@@ -35,7 +49,22 @@ namespace eng
 
         float cpuMs;
         float gpuMs;
+
+        PipelineStats pipelineStats;
+
         bool isGpuValid;
+        bool isPipelineStatsValid;
+    };
+
+
+    struct FrameSample
+    {
+        std::span<const ScopeSample> scopes;
+
+        PipelineStats pipelineStats;
+        bool isPipelineStatsValid;
+
+        uint32_t droppedScopeCount;
     };
 
 
@@ -47,6 +76,8 @@ namespace eng
         struct History
         {
             void Push(float sample);
+
+            float GetSample(uint32_t idx) const;
 
             std::array<float, HISTORY_SIZE> samples = {};
             uint32_t count = 0;
@@ -65,16 +96,25 @@ namespace eng
             History cpu;
             History gpu;
 
+            // The last frame's ones. Not valid if any of the pass boundaries is inside a render pass:
+            // pipeline statistics queries can't be split there.
+            PipelineStats pipelineStats = {};
+
             uint64_t lastSeenFrame = 0;
             uint32_t color = 0;
 
+            PipelineStats framePipelineStats = {};
             float frameCpuMs = 0.f;
             float frameGpuMs = 0.f;
+
+            bool isPipelineStatsValid = false;
+
             bool isFrameGpuValid = false;
+            bool isFramePipelineStatsValid = false;
         };
 
     public:
-        void AddFrame(std::span<const ScopeSample> scopes, uint32_t droppedScopeCount);
+        void AddFrame(const FrameSample& frame);
         void AddFrameTime(float frameTimeMs);
 
         void Clear();
@@ -82,7 +122,11 @@ namespace eng
         std::span<const uint64_t> GetRootKeys() const;
         const Node* FindNode(uint64_t key) const;
 
-        const History& GetFrameTimeHistory() const;
+        const History& GetCpuFrameTimeHistory() const;
+        const History& GetGpuFrameTimeHistory() const;
+
+        const PipelineStats& GetFramePipelineStats() const;
+        bool IsFramePipelineStatsValid() const;
 
         // Scopes of the last added frame that were not profiled because of the per frame scope limit
         uint32_t GetDroppedScopeCount() const;
@@ -92,10 +136,15 @@ namespace eng
         std::vector<uint64_t> m_rootKeys;
         std::vector<uint64_t> m_frameKeys;
 
-        History m_frameTime;
+        History m_cpuFrameTime;
+        History m_gpuFrameTime;
+
+        PipelineStats m_framePipelineStats = {};
 
         uint64_t m_frameCount = 0;
         uint32_t m_droppedScopeCount = 0;
+
+        bool m_isFramePipelineStatsValid = false;
     };
 
 
@@ -113,16 +162,19 @@ namespace eng
 
         ~Profiler();
 
-        Profiler& Create(vkn::Device* pDevice);
+        Profiler& Create(vkn::Device* pDevice, bool isPipelineStatsQueryEnabled);
         Profiler& Destroy();
 
-        // The GPU must have finished the previously profiled frame: its timings are read back here
+        // The GPU must have finished the previously profiled frame: its timings are read back here.
+        // Must be called outside of a render pass.
         Profiler& BeginFrame(vkn::CmdBuffer& cmd);
         // All the frame's scopes must be closed. Must be called outside of a render pass.
         Profiler& EndFrame(vkn::CmdBuffer& cmd);
 
         // Opens a debug label. Returns true if the scope is also timed: cmd is the frame command buffer and
         // MAX_SCOPES_PER_FRAME isn't reached. The returned value must be passed to EndScope().
+        // If pipeline statistics are supported, the frame is split into pipeline statistics queries at every timed scope
+        // boundary outside of a render pass, which adds some GPU work between passes.
         bool BeginScope(vkn::CmdBuffer& cmd, std::string_view name, uint32_t color);
         void EndScope(vkn::CmdBuffer& cmd, bool isTimed);
 
@@ -131,6 +183,7 @@ namespace eng
         TracyVkCtx GetTracyCtx() const;
 
         bool IsGpuTimingSupported() const;
+        bool IsPipelineStatsSupported() const;
         bool IsCreated() const;
 
     private:
@@ -146,6 +199,9 @@ namespace eng
             Clock::time_point cpuBegin;
             Clock::time_point cpuEnd;
 
+            uint32_t firstSegment;
+            uint32_t endSegment;
+
             uint32_t color;
 
             char name[64];
@@ -157,10 +213,26 @@ namespace eng
             uint64_t availability;
         };
 
+        struct PipelineStatsQueryResult
+        {
+            PipelineStats stats;
+            uint64_t availability;
+        };
+
+        static constexpr uint32_t INVALID_SEGMENT = UINT32_MAX;
+        static constexpr uint32_t MAX_SEGMENTS_PER_FRAME = 2 * MAX_SCOPES_PER_FRAME + 1;
+
     private:
         Profiler() = default;
 
         void ResolvePendingFrame();
+
+        // Ends the current pipeline statistics segment and begins the next one. Returns the new segment index or
+        // INVALID_SEGMENT if the segments can't be split: pipeline statistics aren't supported or rendering is started.
+        uint32_t SplitPipelineStatsSegment(vkn::CmdBuffer& cmd);
+        
+        // Sums the statistics of segments [firstSegment, endSegment) of the resolved frame. Returns false if any of them is unavailable.
+        bool SumPipelineStats(uint32_t firstSegment, uint32_t endSegment, PipelineStats& outStats) const;
 
     private:
         vkn::CmdPool m_tracyCmdPool;
@@ -168,13 +240,18 @@ namespace eng
         TracyVkCtx m_tracyCtx = nullptr;
 
         vkn::QueryPool m_queryPool;
+        vkn::QueryPool m_pipelineStatsQueryPool;
 
         vkn::CmdBuffer* m_pFrameCmdBuffer = nullptr;
 
         std::vector<Scope> m_scopes;
         std::vector<uint32_t> m_openScopeIndices;
         std::vector<QueryResult> m_queryResults;
+        std::vector<PipelineStatsQueryResult> m_pipelineStatsResults;
         std::vector<ScopeSample> m_scopeSamples;
+
+        std::vector<PipelineStats> m_segmentStatsPrefixSums;
+        std::vector<uint32_t> m_segmentUnavailablePrefixCounts;
 
         PassStats m_passStats;
 
@@ -184,6 +261,7 @@ namespace eng
         float m_timestampPeriodNs = 0.f;
 
         uint32_t m_frameDroppedScopeCount = 0;
+        uint32_t m_segmentCount = 0;
 
         bool m_hasPendingFrame = false;
     };

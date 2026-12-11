@@ -434,9 +434,16 @@ namespace vkn
             return *this;
         }
 
+        Free();
+
         m_barrierList.Swap(cmdBuffer.m_barrierList);
 
+        // Swap() exchanges owners too: each list must keep pushing to the cmd buffer that holds it
+        m_barrierList.m_pCmdBufferOwner = this;
+        cmdBuffer.m_barrierList.m_pCmdBufferOwner = &cmdBuffer;
+
         std::swap(m_pOwner, cmdBuffer.m_pOwner);
+        std::swap(m_ID, cmdBuffer.m_ID);
         std::swap(m_pushDescriptorsCache, cmdBuffer.m_pushDescriptorsCache);
         std::swap(m_blitCache, cmdBuffer.m_blitCache);
         std::swap(m_bufImageCopyCache, cmdBuffer.m_bufImageCopyCache);
@@ -506,6 +513,28 @@ namespace vkn
         VK_ASSERT(queryPool.IsQueryIndexValid(queryIndex));
 
         vkCmdWriteTimestamp2(Get(), stage, queryPool.Get(), queryIndex);
+
+        return *this;
+    }
+
+
+    CmdBuffer& CmdBuffer::CmdBeginQuery(QueryPool& queryPool, uint32_t queryIndex, VkQueryControlFlags flags)
+    {
+        VK_CHECK_CMD_BUFFER_STARTED(this);
+        VK_ASSERT(queryPool.IsQueryIndexValid(queryIndex));
+
+        vkCmdBeginQuery(Get(), queryPool.Get(), queryIndex, flags);
+
+        return *this;
+    }
+
+
+    CmdBuffer& CmdBuffer::CmdEndQuery(QueryPool& queryPool, uint32_t queryIndex)
+    {
+        VK_CHECK_CMD_BUFFER_STARTED(this);
+        VK_ASSERT(queryPool.IsQueryIndexValid(queryIndex));
+
+        vkCmdEndQuery(Get(), queryPool.Get(), queryIndex);
 
         return *this;
     }
@@ -1317,8 +1346,8 @@ namespace vkn
         if (!IsValid()) {
             return *this;
         }
-        
-        m_barrierList = {};
+
+        m_barrierList.Reset();
 
         m_pushDescriptorsCache = {};
         m_blitCache = {};
@@ -1380,8 +1409,16 @@ namespace vkn
             return *this;
         }
 
+        Destroy();
+
         std::swap(m_allocatedBuffers, pool.m_allocatedBuffers);
         std::swap(m_freeIds, pool.m_freeIds);
+
+        for (CmdBuffer& buffer : m_allocatedBuffers) {
+            if (buffer.m_pOwner) {
+                buffer.m_pOwner = this;
+            }
+        }
 
         Base::operator=(std::move(pool));
 

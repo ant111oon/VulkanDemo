@@ -24,7 +24,7 @@ namespace vkn
     template <typename VkHandle>
     inline Handle<VkHandle>::Handle(Handle&& handle) noexcept
     {
-        *this == std::move(handle);
+        *this = std::move(handle);
     }
 
 

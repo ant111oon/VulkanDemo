@@ -29,7 +29,7 @@ namespace vkn
     template <typename VkHandle>
     inline DeviceResource<VkHandle>::DeviceResource(DeviceResource &&handle) noexcept
     {
-        *this == std::move(handle);
+        *this = std::move(handle);
     }
 
 

@@ -36,6 +36,8 @@ namespace vkn
             return *this;
         }
 
+        Destroy();
+
         Base::operator=(std::move(semaphore));
 
         return *this; 

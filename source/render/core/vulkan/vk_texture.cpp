@@ -30,10 +30,25 @@ namespace vkn
             return *this;
         }
 
-        std::swap(m_pOwner, view.m_pOwner);
+        Destroy();
+
         std::swap(m_type, view.m_type);
         std::swap(m_format, view.m_format);
         std::swap(m_subresRange, view.m_subresRange);
+
+        m_pOwner = std::exchange(view.m_pOwner, nullptr);
+        m_pPrevSibling = std::exchange(view.m_pPrevSibling, nullptr);
+        m_pNextSibling = std::exchange(view.m_pNextSibling, nullptr);
+
+        if (m_pPrevSibling) {
+            m_pPrevSibling->m_pNextSibling = this;
+        } else if (m_pOwner) {
+            m_pOwner->m_pFirstView = this;
+        }
+
+        if (m_pNextSibling) {
+            m_pNextSibling->m_pPrevSibling = this;
+        }
 
         Base::operator=(std::move(view));
 
@@ -82,7 +97,7 @@ namespace vkn
 
         VK_ASSERT(IsCreated());
 
-        m_pOwner = pOwner;
+        LinkToOwner(pOwner);
 
         m_type = info.type;
         m_format = info.format;
@@ -120,7 +135,7 @@ namespace vkn
             vkDestroyImageView(device, view, nullptr);
         });
 
-        m_pOwner = nullptr;
+        UnlinkFromOwner();
         m_type = {};
         m_format = {};
         m_subresRange = {};
@@ -139,6 +154,7 @@ namespace vkn
     const Texture& TextureView::GetOwner() const
     {
         VK_ASSERT(IsCreated());
+        VK_ASSERT_MSG(m_pOwner, "Owner texture object of view %s was destroyed", GetDebugName().data());
         return *m_pOwner;
     }
 
@@ -190,7 +206,42 @@ namespace vkn
 
     bool TextureView::IsValid() const
     {
-        return IsCreated() && m_pOwner->IsCreated();
+        return IsCreated() && m_pOwner && m_pOwner->IsCreated();
+    }
+
+
+    void TextureView::LinkToOwner(const Texture* pOwner) noexcept
+    {
+        VK_ASSERT(pOwner);
+        VK_ASSERT(!m_pOwner && !m_pPrevSibling && !m_pNextSibling);
+
+        m_pOwner = pOwner;
+        m_pNextSibling = pOwner->m_pFirstView;
+
+        if (m_pNextSibling) {
+            m_pNextSibling->m_pPrevSibling = this;
+        }
+
+        pOwner->m_pFirstView = this;
+    }
+
+
+    void TextureView::UnlinkFromOwner() noexcept
+    {
+        if (m_pPrevSibling) {
+            m_pPrevSibling->m_pNextSibling = m_pNextSibling;
+        } else if (m_pOwner) {
+            VK_ASSERT(m_pOwner->m_pFirstView == this);
+            m_pOwner->m_pFirstView = m_pNextSibling;
+        }
+
+        if (m_pNextSibling) {
+            m_pNextSibling->m_pPrevSibling = m_pPrevSibling;
+        }
+
+        m_pOwner = nullptr;
+        m_pPrevSibling = nullptr;
+        m_pNextSibling = nullptr;
     }
 
 
@@ -209,6 +260,7 @@ namespace vkn
     Texture::~Texture()
     {
         Destroy();
+        DetachViews();
     }
 
 
@@ -217,10 +269,12 @@ namespace vkn
         if (this == &image) {
             return *this;
         }
-        
-        std::swap(m_allocation, image.m_allocation);
-        std::swap(m_allocInfo, image.m_allocInfo);
-        
+
+        Destroy();
+
+        m_memory = std::move(image.m_memory);
+        m_memory.SetOwner(this);
+
         std::swap(m_type, image.m_type);
         std::swap(m_extent, image.m_extent);
         std::swap(m_format, image.m_format);
@@ -228,6 +282,8 @@ namespace vkn
         std::swap(m_layersCount, image.m_layersCount);
 
         std::swap(m_accessTracker, image.m_accessTracker);
+
+        AdoptViews(image);
 
         Base::operator=(std::move(image));
 
@@ -248,8 +304,6 @@ namespace vkn
         VK_ASSERT(info.arrayLayers >= 1);
         VK_ASSERT(Allocator::Inst().IsCreated());
 
-        VkDevice vkDevice = info.pDevice->Get();
-
         VkImageCreateInfo ci = {};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ci.flags = info.flags;
@@ -266,17 +320,13 @@ namespace vkn
         ci.pQueueFamilyIndices = nullptr;
         ci.initialLayout = info.initialLayout;
 
-        VmaAllocationCreateInfo allocCI = {};
-        allocCI.usage = info.pAllocInfo->usage;
-        allocCI.flags = info.pAllocInfo->flags;
-
-        Base::Create(info.pDevice, [&ci, &allocCI, &allocation = m_allocation, &allocInfo = m_allocInfo](VkImage& dstImage) {
-            VK_CHECK(vmaCreateImage(Allocator::Inst().Get(), &ci, &allocCI, &dstImage, &allocation, &allocInfo));
-            return dstImage != VK_NULL_HANDLE;
+        Base::Create(info.pDevice, [this, &ci, pAllocInfo = info.pAllocInfo](VkImage& texture) {
+            m_memory = Allocator::Inst().AllocateTexture(ci, *pAllocInfo, MemoryOwner{ this, MemoryOwner::Type::TEXTURE }, texture);
+            return texture != VK_NULL_HANDLE && m_memory.IsAllocated();
         });
-        
+
         VK_ASSERT_MSG(IsCreated(), "Failed to create Vulkan texture");
-        VK_ASSERT_MSG(m_allocation != VK_NULL_HANDLE, "Failed to allocate Vulkan texture memory");
+        VK_ASSERT_MSG(m_memory.IsAllocated(), "Failed to allocate Vulkan texture memory");
 
         m_type = info.type;
         m_extent = info.extent;
@@ -296,12 +346,11 @@ namespace vkn
             return *this;
         }
 
-        Base::Destroy([&allocation = m_allocation](VkImage& image) {
-            vmaDestroyImage(Allocator::Inst().Get(), image, allocation);
-            allocation = VK_NULL_HANDLE;
+        Base::Destroy([vkDevice = GetDevice().Get()](VkImage& texture) {
+            vkDestroyImage(vkDevice, texture, nullptr);
         });
 
-        m_allocInfo = {};
+        m_memory.Free();
 
         m_type = {};
         m_extent = {};
@@ -326,6 +375,48 @@ namespace vkn
     {
         VK_ASSERT(IsCreated());
         return m_accessTracker;
+    }
+
+
+    void Texture::AdoptViews(Texture& other) noexcept
+    {
+        TextureView* pFirst = std::exchange(other.m_pFirstView, nullptr);
+
+        if (!pFirst) {
+            return;
+        }
+
+        TextureView* pLast = pFirst;
+
+        for (TextureView* pView = pFirst; pView != nullptr; pView = pView->m_pNextSibling) {
+            pView->m_pOwner = this;
+            pLast = pView;
+        }
+
+        // Views this object already had (of the image destroyed on move) stay linked, after the adopted ones
+        pLast->m_pNextSibling = m_pFirstView;
+
+        if (m_pFirstView) {
+            m_pFirstView->m_pPrevSibling = pLast;
+        }
+
+        m_pFirstView = pFirst;
+    }
+
+
+    void Texture::DetachViews() noexcept
+    {
+        TextureView* pView = std::exchange(m_pFirstView, nullptr);
+
+        while (pView) {
+            TextureView* pNext = pView->m_pNextSibling;
+
+            pView->m_pOwner = nullptr;
+            pView->m_pPrevSibling = nullptr;
+            pView->m_pNextSibling = nullptr;
+
+            pView = pNext;
+        }
     }
 
 
@@ -393,17 +484,17 @@ namespace vkn
     }
 
 
-    VkDeviceMemory Texture::GetMemory() const
+    const Memory& Texture::GetMemory() const
     {
         VK_ASSERT(IsCreated());
-        return m_allocInfo.deviceMemory;
+        return m_memory;
     }
 
 
     VkDeviceSize Texture::GetMemorySize() const
     {
         VK_ASSERT(IsCreated());
-        return m_allocInfo.size;
+        return m_memory.GetSize();
     }
 
 
@@ -483,6 +574,8 @@ namespace vkn
         if (this == &sampler) {
             return *this;
         }
+
+        Destroy();
 
         Base::operator=(std::move(sampler));
 

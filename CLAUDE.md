@@ -44,7 +44,7 @@ cd build && ./VkEngine.exe [path/to/scene.gltf]
 - `source/main.cpp` — **the renderer and application itself**: all GPU structs, resources (file-static `s_*` globals), descriptor/PSO setup, scene loading, every render pass, and the frame loop.
 
 ### Vulkan feature model
-Vulkan 1.4 instance; uses dynamic rendering (`CmdBeginRendering`), synchronization2, `VK_EXT_descriptor_buffer`, `VK_KHR_push_descriptor`, extended dynamic state 3, and maintenance8. There is a single frame in flight: `RenderScene()` waits on `s_renderFinishedFence` before reusing resources.
+Vulkan 1.4 instance; uses dynamic rendering (`CmdBeginRendering`), synchronization2, `VK_EXT_descriptor_buffer`, `VK_KHR_push_descriptor`, extended dynamic state 3, and maintenance8. There is a single frame in flight: `RenderScene()` waits on `s_renderFinishedFence` before reusing resources. Profiling builds also enable `pipelineStatisticsQuery`: the in-app profiler (`core/engine/profiler`) times every `TM_GPU_MARKER*` scope and splits pipeline statistics queries at scope boundaries outside a render pass, so a marker that begins or ends between `CmdBeginRendering`/`CmdEndRendering` gets no statistics of its own (they count toward its parent).
 
 Descriptors use two sets per pipeline:
 - **Set 0 (`DESC_SET_PER_FRAME`)** — the "common" set in a descriptor buffer: samplers, common/camera CBs, geometry streams, mesh/LOD/material/instance buffers, material texture and sampler arrays, depth, HZB. It's bound with `CmdBindDescriptorBufferSets(pso, { GetDescriptorSetIndex(CommonDescSetDesc{}), DESC_SET_PER_FRAME })`.

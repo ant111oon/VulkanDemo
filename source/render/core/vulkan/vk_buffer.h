@@ -62,8 +62,9 @@ namespace vkn
 
         Buffer& Unmap();
 
-        VkDeviceMemory GetMemory() const;
         VkDeviceAddress GetDeviceAddress() const;
+        
+        const Memory& GetMemory() const;
         VkDeviceSize GetMemorySize() const;
 
         bool IsMapped() const;
@@ -92,8 +93,7 @@ namespace vkn
         };
 
     private:
-        VmaAllocation m_allocation = VK_NULL_HANDLE;
-        VmaAllocationInfo m_allocInfo = {};
+        Memory m_memory;
 
         VkDeviceSize m_size = 0;
         VkDeviceAddress m_deviceAddress = 0;

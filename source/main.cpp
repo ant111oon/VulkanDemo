@@ -1841,6 +1841,10 @@ static int32_t s_forcedGeomLOD = -1;
 
 static size_t s_frameNumber = 0;
 static float s_frameTime = M3D_EPS;
+
+#ifdef ENG_PROFILING_ENABLED
+static bool s_isMemoryBudgetExtEnabled = false;
+#endif
 static bool s_swapchainRecreateRequired = false;
 static bool s_flyCameraMode = false;
 // static bool s_csmTestMode = false;
@@ -2515,6 +2519,12 @@ static void CreateVkMemoryAllocator()
     // RenderDoc doesn't work with buffer device address if you use VMA :(
     vkAllocatorCreateInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 
+#ifdef ENG_PROFILING_ENABLED
+    if (s_isMemoryBudgetExtEnabled) {
+        vkAllocatorCreateInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    }
+#endif
+
     vkn::Allocator::Inst().Create(vkAllocatorCreateInfo);
     CORE_ASSERT(vkn::Allocator::Inst().IsCreated());
 }
@@ -2553,13 +2563,21 @@ static void CreateVkPhysAndLogicalDevices()
     s_vkPhysDevice.Create(physDeviceCreateInfo);
     CORE_ASSERT(s_vkPhysDevice.IsCreated()); 
 
-    constexpr std::array deviceExtensions = {
+    std::vector<const char*> deviceExtensions = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
         VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
     };
+
+#ifdef ENG_PROFILING_ENABLED
+    s_isMemoryBudgetExtEnabled = s_vkPhysDevice.IsExtensionSupported(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+
+    if (s_isMemoryBudgetExtEnabled) {
+        deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    }
+#endif
 
     VkPhysicalDeviceMaintenance8FeaturesKHR maintenance8Features = {};
     maintenance8Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR;
@@ -2622,6 +2640,9 @@ static void CreateVkPhysAndLogicalDevices()
     features2.features.fillModeNonSolid = VK_TRUE;
     features2.features.shaderInt64 = VK_TRUE;
     features2.features.depthBounds = VK_TRUE;
+#ifdef ENG_PROFILING_ENABLED
+    features2.features.pipelineStatisticsQuery = s_vkPhysDevice.GetFeatures2().features.pipelineStatisticsQuery;
+#endif
 
     vkn::DeviceCreateInfo deviceCreateInfo = {};
     deviceCreateInfo.pPhysDevice = &s_vkPhysDevice;
@@ -8618,11 +8639,22 @@ namespace DbgUI
     enum PassStatsColumn : int32_t
     {
         PASS_STATS_COLUMN_NAME,
+        PASS_STATS_COLUMN_SHARE,
         PASS_STATS_COLUMN_AVG,
-        PASS_STATS_COLUMN_MIN,
         PASS_STATS_COLUMN_MAX,
+        PASS_STATS_COLUMN_PERCENT,
+        PASS_STATS_COLUMN_TREND,
+
+        PASS_STATS_COLUMN_PRIMS,
+        PASS_STATS_COLUMN_VS_INVOCATIONS,
+        PASS_STATS_COLUMN_CLIP_PRIMS,
+        PASS_STATS_COLUMN_PS_INVOCATIONS,
+        PASS_STATS_COLUMN_PS_PER_PIXEL,
+        PASS_STATS_COLUMN_CS_INVOCATIONS,
 
         PASS_STATS_COLUMN_COUNT,
+
+        PASS_STATS_COLUMN_FIRST_PIPELINE_STAT = PASS_STATS_COLUMN_PRIMS,
     };
 
     enum PassStatsSortKey : uint32_t
@@ -8630,53 +8662,159 @@ namespace DbgUI
         PASS_STATS_SORT_KEY_EXECUTION_ORDER,
         PASS_STATS_SORT_KEY_NAME,
         PASS_STATS_SORT_KEY_AVG,
-        PASS_STATS_SORT_KEY_MIN,
         PASS_STATS_SORT_KEY_MAX,
 
         PASS_STATS_SORT_KEY_COUNT,
     };
 
 
-    static constexpr const char* PASS_STATS_SORT_KEY_NAMES[] = {
-        "Execution Order",
-        "Name",
-        "Avg Time",
-        "Min Time",
-        "Max Time",
-    };
-    static_assert(_countof(PASS_STATS_SORT_KEY_NAMES) == PASS_STATS_SORT_KEY_COUNT);
-
-
-    struct PassStatsSortSpec
+    struct StatsColumnDesc
     {
-        PassStatsSortKey key = PASS_STATS_SORT_KEY_EXECUTION_ORDER;
+        const char* pName;
+        const char* pTooltip;
+        const char* pWidthSample;  // the widest expected cell text of a fixed column, nullptr if there is no such
+        float minWidthInFontSizes; // the minimal width of a fixed column
+        ImGuiTableColumnFlags flags;
+        bool isSortable;           // a fixed sortable column gets room for the sort arrow
+    };
+
+
+    struct SortKeyDesc
+    {
+        const char* pName;
+        bool isDescendingByDefault; // costs and sizes read best from the largest one
+        bool hasColumn;             // whether a column header shows and flips the sort direction
+    };
+
+
+    struct SortSpec
+    {
+        uint32_t key = 0;
         bool isDescending = false;
     };
 
 
-    struct PassStatsTabState
+    struct PlotFitState
     {
-        void ResetPlotAutoFit()
+        void Reset()
         {
-            isPlotAutoFit = true;
-            hasPlotFitRange = false;
+            isAutoFit = true;
+            hasRange = false;
         }
 
-        PassStatsSortSpec sortSpec;
+        float minValue = 0.f;
+        float maxValue = 0.f;
+
+        bool isAutoFit = true;
+        bool hasRange = false;
+    };
+
+
+    struct HistoryPlotDesc
+    {
+        const char* pXAxisLabel;
+        const char* pYAxisFormat;
+        const char* pValueFormat; // a sample's value and unit in the hover tooltip
+        const char* pAgeUnit;     // the unit of the sample ages on the X axis
+        float sampleAge;          // the time between two samples in pAgeUnit
+        double maxValue;          // zoom out limit of the Y axis
+        double minFitPadding;     // keeps a constant value off the plot borders
+    };
+
+
+    static constexpr StatsColumnDesc PASS_STATS_COLUMNS[] = {
+        { "Pass",       "Right-click a header to show or hide columns",                         nullptr,   12.f, ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoHide, true },
+        { "Share",      "Average time relative to the frame's",                                 nullptr,    5.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "ms",         "Average time over the plotted frames",                                 "000.00",   0.f, ImGuiTableColumnFlags_WidthFixed, true },
+        { "Max",        "Highest time over the plotted frames",                                 "000.00",   0.f, ImGuiTableColumnFlags_WidthFixed, true },
+        { "%",          "Average time relative to the frame's",                                 "100.0%",   0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Trend",      "Time over the plotted frames",                                         nullptr,    5.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Prims",      "Input assembly primitives of the last frame",                          "000.00M",  0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "VS Inv",     "Vertex shader invocations of the last frame",                          "000.00M",  0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Clip Prims", "Primitives output by the clipping stage in the last frame",            "000.00M",  0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "PS Inv",     "Fragment shader invocations of the last frame",                        "000.00M",  0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "PS/Px",      "Fragment shader invocations per screen pixel: overdraw of full resolution passes", "000.00", 0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "CS Inv",     "Compute shader invocations of the last frame",                         "000.00M",  0.f, ImGuiTableColumnFlags_WidthFixed, false },
+    };
+    static_assert(_countof(PASS_STATS_COLUMNS) == PASS_STATS_COLUMN_COUNT);
+
+
+    static constexpr SortKeyDesc PASS_STATS_SORT_KEYS[] = {
+        { "Frame order", false, false },
+        { "Name",        false, true },
+        { "By cost",     true,  true },
+        { "By max",      true,  true },
+    };
+    static_assert(_countof(PASS_STATS_SORT_KEYS) == PASS_STATS_SORT_KEY_COUNT);
+
+
+    static constexpr HistoryPlotDesc PASS_HISTORY_PLOT_DESC = {
+        "dashed = avg | click a pass to plot it | double-click to re-fit", "%.2f", "%.3f ms", "frames", 1.f, 10'000.0, 0.001 };
+
+
+    static constexpr ImVec4 PERF_GPU_FRAME_COLOR(0.4f, 0.7f, 1.f, 1.f);
+    static constexpr ImVec4 PERF_CPU_FRAME_COLOR(0.55f, 0.85f, 0.55f, 1.f);
+    static constexpr ImVec4 PERF_HOT_PASS_COLOR(1.f, 0.6f, 0.2f, 1.f);
+
+    // Passes taking at least this share of the frame have their time highlighted
+    static constexpr float PERF_HOT_PASS_SHARE = 0.1f;
+
+
+    struct PassStatsTabState
+    {
+        void Select(uint64_t key)
+        {
+            selectedKey = key == selectedKey ? 0 : key;
+            plotFit.Reset();
+        }
+
+        ImGuiTextFilter filter;
+
+        SortSpec sortSpec = { PASS_STATS_SORT_KEY_EXECUTION_ORDER, false };
+        PlotFitState plotFit;
 
         uint64_t selectedKey = 0;
-        
-        float plotFitMinMs = 0.f;
-        float plotFitMaxMs = 0.f;
-        
-        bool isPlotAutoFit = true;
-        bool hasPlotFitRange = false;
+    };
+
+
+    struct PassFilterResult
+    {
+        std::unordered_set<uint64_t> visibleKeys;
+        std::unordered_set<uint64_t> openKeys; // ancestors of the passes matching the filter
+    };
+
+
+    struct PassRowsContext
+    {
+        const eng::PassStats* pStats;
+        PassStatsTabState* pState;
+        const PassFilterResult* pFilterResult; // nullptr if the filter is empty
+
+        double renderPixelCount;
+        float frameMs;
+
+        bool isGpu;
+        bool hasPipelineStats;
+    };
+
+
+    struct PlotSeries
+    {
+        const char* pName;
+        const eng::PassStats::History* pHistory;
+        ImVec4 color;
     };
 
 
     static const eng::PassStats::History& GetPassHistory(const eng::PassStats::Node& node, bool isGpu)
     {
         return isGpu ? node.gpu : node.cpu;
+    }
+
+
+    static float GetFrameShare(float ms, float frameMs)
+    {
+        return frameMs > 0.f ? ms / frameMs : 0.f;
     }
 
 
@@ -8700,7 +8838,141 @@ namespace DbgUI
     }
 
 
-    static bool PassStatsLess(const eng::PassStats::Node& lhs, const eng::PassStats::Node& rhs, bool isGpu, PassStatsSortKey sortKey)
+    static ImU32 MarkerColorToU32(uint32_t color)
+    {
+        return ImGui::ColorConvertFloat4ToU32(MarkerColorToImGui(color));
+    }
+
+
+    static std::array<char, 16> FormatCount(uint64_t count)
+    {
+        std::array<char, 16> text = {};
+        const double value = static_cast<double>(count);
+
+        if (value >= 1e9) {
+            snprintf(text.data(), text.size(), "%.2fG", value * 1e-9);
+        } else if (value >= 1e6) {
+            snprintf(text.data(), text.size(), "%.2fM", value * 1e-6);
+        } else if (value >= 1e3) {
+            snprintf(text.data(), text.size(), "%.1fK", value * 1e-3);
+        } else {
+            snprintf(text.data(), text.size(), "%llu", static_cast<unsigned long long>(count));
+        }
+
+        return text;
+    }
+
+
+    static void DrawCountText(uint64_t count)
+    {
+        if (count == 0) {
+            ImGui::TextDisabled("-");
+        } else {
+            ImGui::TextUnformatted(FormatCount(count).data());
+        }
+    }
+
+
+    static void DrawPerPixelText(uint64_t count, double pixelCount)
+    {
+        if (count == 0 || pixelCount <= 0.0) {
+            ImGui::TextDisabled("-");
+        } else {
+            ImGui::Text("%.2f", static_cast<double>(count) / pixelCount);
+        }
+    }
+
+
+    static void DrawMarkedText(const char* pText, ImU32 markerColor, bool isSquareMarker)
+    {
+        const float markerSize = ImGui::GetFontSize() * 0.55f;
+        const float halfMarkerSize = markerSize * 0.5f;
+        const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+
+        ImGui::Dummy(ImVec2(markerSize, 0.f));
+        ImGui::SameLine(0.f, spacing);
+
+        ImGui::TextUnformatted(pText);
+
+        const ImVec2 textMin = ImGui::GetItemRectMin();
+        const ImVec2 textMax = ImGui::GetItemRectMax();
+        const ImVec2 center(textMin.x - spacing - halfMarkerSize, (textMin.y + textMax.y) * 0.5f);
+
+        ImDrawList* pDrawList = ImGui::GetWindowDrawList();
+
+        if (isSquareMarker) {
+            pDrawList->AddRectFilled(ImVec2(center.x - halfMarkerSize, center.y - halfMarkerSize),
+                ImVec2(center.x + halfMarkerSize, center.y + halfMarkerSize), markerColor, markerSize * 0.15f);
+        } else {
+            pDrawList->AddCircleFilled(center, halfMarkerSize, markerColor);
+        }
+    }
+
+
+    static bool DrawToggleButton(const char* pLabel, bool isActive)
+    {
+        if (isActive) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        }
+
+        const bool isPressed = ImGui::Button(pLabel);
+
+        if (isActive) {
+            ImGui::PopStyleColor();
+        }
+
+        return isPressed;
+    }
+
+
+    static std::span<const uint64_t> GetFrameLevelKeys(const eng::PassStats& stats)
+    {
+        std::span<const uint64_t> keys = stats.GetRootKeys();
+
+        while (keys.size() == 1) {
+            const eng::PassStats::Node* pNode = stats.FindNode(keys[0]);
+            CORE_ASSERT(pNode != nullptr);
+
+            if (pNode->children.empty()) {
+                break;
+            }
+
+            keys = pNode->children;
+        }
+
+        return keys;
+    }
+
+
+    // A pass is visible if it, any of its ancestors or any of its descendants passes the filter. Returns whether the pass is visible.
+    static bool CollectFilteredPasses(const eng::PassStats& stats, uint64_t key, const ImGuiTextFilter& filter, bool isAncestorMatched, PassFilterResult& result)
+    {
+        const eng::PassStats::Node* pNode = stats.FindNode(key);
+        CORE_ASSERT(pNode != nullptr);
+
+        const bool isMatched = isAncestorMatched || filter.PassFilter(pNode->name.c_str());
+
+        bool hasVisibleChild = false;
+
+        for (uint64_t childKey : pNode->children) {
+            hasVisibleChild = CollectFilteredPasses(stats, childKey, filter, isMatched, result) || hasVisibleChild;
+        }
+
+        if (!isMatched && hasVisibleChild) {
+            result.openKeys.insert(key);
+        }
+
+        const bool isVisible = isMatched || hasVisibleChild;
+
+        if (isVisible) {
+            result.visibleKeys.insert(key);
+        }
+
+        return isVisible;
+    }
+
+
+    static bool PassStatsLess(const eng::PassStats::Node& lhs, const eng::PassStats::Node& rhs, bool isGpu, uint32_t sortKey)
     {
         const eng::PassStats::History& lhsHistory = GetPassHistory(lhs, isGpu);
         const eng::PassStats::History& rhsHistory = GetPassHistory(rhs, isGpu);
@@ -8708,7 +8980,6 @@ namespace DbgUI
         switch (sortKey) {
             case PASS_STATS_SORT_KEY_NAME: return lhs.name < rhs.name;
             case PASS_STATS_SORT_KEY_AVG:  return lhsHistory.avg < rhsHistory.avg;
-            case PASS_STATS_SORT_KEY_MIN:  return lhsHistory.min < rhsHistory.min;
             case PASS_STATS_SORT_KEY_MAX:  return lhsHistory.max < rhsHistory.max;
             default:
                 CORE_ASSERT_FAIL("Invalid pass stats sort key: %u", sortKey);
@@ -8717,43 +8988,29 @@ namespace DbgUI
     }
 
 
-    static void DrawPassStatsSortControls(PassStatsSortSpec& sortSpec)
-    {
-        const float comboWidth = 
-            ImGui::CalcTextSize(PASS_STATS_SORT_KEY_NAMES[PASS_STATS_SORT_KEY_EXECUTION_ORDER]).x +
-            ImGui::GetStyle().FramePadding.x * 2.f + 
-            ImGui::GetFrameHeight();
-
-        ImGui::SetNextItemWidth(comboWidth);
-
-        if (ImGui::BeginCombo("Sort By", PASS_STATS_SORT_KEY_NAMES[sortSpec.key])) {
-            for (uint32_t i = 0; i < PASS_STATS_SORT_KEY_COUNT; ++i) {
-                const bool isSelected = i == sortSpec.key;
-
-                if (ImGui::Selectable(PASS_STATS_SORT_KEY_NAMES[i], isSelected) && !isSelected) {
-                    sortSpec.key = static_cast<PassStatsSortKey>(i);
-                    sortSpec.isDescending = sortSpec.key >= PASS_STATS_SORT_KEY_AVG;
-                }
-
-                if (isSelected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            }
-
-            ImGui::EndCombo();
-        }
-    }
-
-
-    // The column whose header shows and flips the sort direction, -1 for the execution order
-    static int32_t GetPassStatsSortColumn(PassStatsSortKey sortKey)
+    static int32_t GetPassStatsSortColumn(uint32_t sortKey)
     {
         switch (sortKey) {
             case PASS_STATS_SORT_KEY_NAME: return PASS_STATS_COLUMN_NAME;
             case PASS_STATS_SORT_KEY_AVG:  return PASS_STATS_COLUMN_AVG;
-            case PASS_STATS_SORT_KEY_MIN:  return PASS_STATS_COLUMN_MIN;
             case PASS_STATS_SORT_KEY_MAX:  return PASS_STATS_COLUMN_MAX;
             default: return -1;
+        }
+    }
+
+
+    static eng::PipelineStatID GetColumnPipelineStat(int32_t column)
+    {
+        switch (column) {
+            case PASS_STATS_COLUMN_PRIMS:          return eng::PIPELINE_STAT_IA_PRIMITIVES;
+            case PASS_STATS_COLUMN_VS_INVOCATIONS: return eng::PIPELINE_STAT_VS_INVOCATIONS;
+            case PASS_STATS_COLUMN_CLIP_PRIMS:     return eng::PIPELINE_STAT_CLIPPING_PRIMITIVES;
+            case PASS_STATS_COLUMN_PS_INVOCATIONS: return eng::PIPELINE_STAT_FS_INVOCATIONS;
+            case PASS_STATS_COLUMN_PS_PER_PIXEL:   return eng::PIPELINE_STAT_FS_INVOCATIONS;
+            case PASS_STATS_COLUMN_CS_INVOCATIONS: return eng::PIPELINE_STAT_CS_INVOCATIONS;
+            default:
+                CORE_ASSERT_FAIL("Column %d has no pipeline statistic", column);
+                return eng::PIPELINE_STAT_COUNT;
         }
     }
 
@@ -8777,14 +9034,433 @@ namespace DbgUI
     }
 
 
-    // Replaces ImGui::TableHeadersRow(): the sort key is chosen in the combo, the sorted column's header flips its direction
-    static void DrawPassStatsHeaderRow(PassStatsSortSpec& sortSpec)
+    static void DrawShareBar(float share, ImU32 color)
     {
-        const int32_t sortColumn = GetPassStatsSortColumn(sortSpec.key);
+        const float width = glm::max(ImGui::GetContentRegionAvail().x, 1.f);
+        const float height = ImGui::GetTextLineHeight();
+        const float barHeight = glm::max(height * 0.35f, 2.f);
 
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const float barY = pos.y + (height - barHeight) * 0.5f;
+
+        ImDrawList* pDrawList = ImGui::GetWindowDrawList();
+        pDrawList->AddRectFilled(ImVec2(pos.x, barY), ImVec2(pos.x + width, barY + barHeight), ImGui::GetColorU32(ImGuiCol_FrameBg));
+
+        const float fillWidth = width * glm::clamp(share, 0.f, 1.f);
+
+        if (fillWidth > 0.f) {
+            pDrawList->AddRectFilled(ImVec2(pos.x, barY), ImVec2(pos.x + fillWidth, barY + barHeight), color);
+        }
+
+        ImGui::Dummy(ImVec2(width, height));
+    }
+
+
+    static void DrawSparkline(const eng::PassStats::History& history, ImU32 color)
+    {
+        const ImVec2 size(glm::max(ImGui::GetContentRegionAvail().x, 1.f), ImGui::GetTextLineHeight());
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+
+        ImGui::Dummy(size);
+
+        if (history.count < 2 || !ImGui::IsItemVisible()) {
+            return;
+        }
+
+        // The range is at least 5% of the highest time, so the noise of a steady pass stays flat
+        float minMs = history.min;
+        float maxMs = history.max;
+
+        const float minRangeMs = glm::max(maxMs * 0.05f, 0.001f);
+
+        if (maxMs - minMs < minRangeMs) {
+            const float centerMs = (minMs + maxMs) * 0.5f;
+
+            minMs = centerMs - minRangeMs * 0.5f;
+            maxMs = centerMs + minRangeMs * 0.5f;
+        }
+
+        std::array<ImVec2, eng::PassStats::HISTORY_SIZE> points;
+
+        const float stepX = size.x / static_cast<float>(history.count - 1);
+
+        for (uint32_t i = 0; i < history.count; ++i) {
+            const float t = (history.GetSample(i) - minMs) / (maxMs - minMs);
+            points[i] = ImVec2(pos.x + stepX * static_cast<float>(i), pos.y + size.y - 1.f - t * (size.y - 2.f));
+        }
+
+        ImGui::GetWindowDrawList()->AddPolyline(points.data(), static_cast<int>(history.count), color, ImDrawFlags_None, 1.f);
+    }
+
+
+    static void DrawPlotDashedHLine(double y, ImU32 color)
+    {
+        static constexpr float DASH_LENGTH = 6.f;
+        static constexpr float GAP_LENGTH = 4.f;
+
+        const ImPlotRect limits = ImPlot::GetPlotLimits();
+
+        const ImVec2 begin = ImPlot::PlotToPixels(limits.X.Min, y);
+        const ImVec2 end = ImPlot::PlotToPixels(limits.X.Max, y);
+
+        ImDrawList* pDrawList = ImPlot::GetPlotDrawList();
+
+        ImPlot::PushPlotClipRect();
+
+        for (float x = begin.x; x < end.x; x += DASH_LENGTH + GAP_LENGTH) {
+            pDrawList->AddLine(ImVec2(x, begin.y), ImVec2(glm::min(x + DASH_LENGTH, end.x), begin.y), color, 1.f);
+        }
+
+        ImPlot::PopPlotClipRect();
+    }
+
+
+    static void DrawHistoryPlot(const PlotSeries& series, const HistoryPlotDesc& desc, PlotFitState& fit, float height)
+    {
+        static constexpr double X_MAX = static_cast<double>(eng::PassStats::HISTORY_SIZE - 1);
+        static constexpr double FIT_PADDING = 0.1; // part of the fitted range added below and above it
+
+        const eng::PassStats::History& history = *series.pHistory;
+
+        // The fitted range only grows, so the plot isn't rescaled every frame
+        if (fit.isAutoFit && history.count > 0) {
+            if (fit.hasRange) {
+                fit.minValue = glm::min(fit.minValue, history.min);
+                fit.maxValue = glm::max(fit.maxValue, history.max);
+            } else {
+                fit.minValue = history.min;
+                fit.maxValue = history.max;
+                fit.hasRange = true;
+            }
+        }
+
+        if (!ImPlot::BeginPlot("##History", ImVec2(-1.f, height), ImPlotFlags_NoMenus | ImPlotFlags_NoMouseText)) {
+            return;
+        }
+
+        char oldestTickLabel[32] = {};
+        snprintf(oldestTickLabel, sizeof(oldestTickLabel), "-%g %s",
+            static_cast<double>(eng::PassStats::HISTORY_SIZE) * static_cast<double>(desc.sampleAge), desc.pAgeUnit);
+
+        const double xTicks[] = { 0.0, X_MAX };
+        const char* const xTickLabels[] = { oldestTickLabel, "now" };
+
+        ImPlot::SetupAxis(ImAxis_X1, desc.pXAxisLabel);
+        ImPlot::SetupAxisTicks(ImAxis_X1, xTicks, static_cast<int>(_countof(xTicks)), xTickLabels);
+        ImPlot::SetupAxisLimitsConstraints(ImAxis_X1, 0.0, X_MAX);
+
+        ImPlot::SetupAxis(ImAxis_Y1, nullptr);
+        ImPlot::SetupAxisFormat(ImAxis_Y1, desc.pYAxisFormat);
+        ImPlot::SetupAxisLimitsConstraints(ImAxis_Y1, 0.0, desc.maxValue);
+
+        ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_NoButtons);
+
+        if (fit.isAutoFit && fit.hasRange) {
+            const double fitMin = static_cast<double>(fit.minValue);
+            const double fitMax = static_cast<double>(fit.maxValue);
+            const double padding = glm::max((fitMax - fitMin) * FIT_PADDING, desc.minFitPadding);
+
+            ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, X_MAX, ImPlotCond_Always);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, glm::max(fitMin - padding, 0.0), fitMax + padding, ImPlotCond_Always);
+        } else {
+            ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, X_MAX, ImPlotCond_Once);
+        }
+
+        // The newest sample is at X_MAX
+        const double xStart = static_cast<double>(eng::PassStats::HISTORY_SIZE - history.count);
+        const int32_t offset = history.count == eng::PassStats::HISTORY_SIZE ? static_cast<int32_t>(history.head) : 0;
+
+        ImPlotSpec fillSpec;
+        fillSpec.FillColor = series.color;
+        fillSpec.FillAlpha = 0.15f;
+        fillSpec.Offset = offset;
+        fillSpec.Flags = ImPlotItemFlags_NoLegend;
+        ImPlot::PlotShaded("##Fill", history.samples.data(), static_cast<int>(history.count), 0.0, 1.0, xStart, fillSpec);
+
+        ImPlotSpec lineSpec;
+        lineSpec.LineColor = series.color;
+        lineSpec.Offset = offset;
+        ImPlot::PlotLine(series.pName, history.samples.data(), static_cast<int>(history.count), 1.0, xStart, lineSpec);
+
+        const ImU32 seriesColor = ImGui::ColorConvertFloat4ToU32(series.color);
+
+        if (history.count > 0) {
+            DrawPlotDashedHLine(static_cast<double>(history.avg), seriesColor);
+        }
+
+        const bool isPlotHovered = ImPlot::IsPlotHovered();
+
+        if (isPlotHovered && history.count > 0) {
+            const int64_t sampleIdx = std::llround(ImPlot::GetPlotMousePos().x - xStart);
+
+            if (sampleIdx >= 0 && sampleIdx < static_cast<int64_t>(history.count)) {
+                const float sampleValue = history.GetSample(static_cast<uint32_t>(sampleIdx));
+                const double sampleAge = static_cast<double>(history.count - 1 - sampleIdx) * static_cast<double>(desc.sampleAge);
+
+                ImPlot::PushPlotClipRect();
+                ImPlot::GetPlotDrawList()->AddCircleFilled(ImPlot::PlotToPixels(xStart + static_cast<double>(sampleIdx), sampleValue), 3.f, seriesColor);
+                ImPlot::PopPlotClipRect();
+
+                std::array<char, 32> valueText = {};
+                snprintf(valueText.data(), valueText.size(), desc.pValueFormat, sampleValue);
+
+                ImGui::SetTooltip("%g %s ago: %s", sampleAge, desc.pAgeUnit, valueText.data());
+            }
+        }
+
+        if (isPlotHovered || ImPlot::IsAxisHovered(ImAxis_X1) || ImPlot::IsAxisHovered(ImAxis_Y1)) {
+            const bool isZooming = ImGui::GetIO().MouseWheel != 0.f;
+            const bool isDragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left) || ImGui::IsMouseDragging(ImGuiMouseButton_Right);
+
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                fit.Reset();
+            } else if (isZooming || isDragging) {
+                fit.isAutoFit = false;
+            }
+        }
+
+        ImPlot::EndPlot();
+    }
+
+
+    static void DrawPlottedSeriesSummary(const PlotSeries& series, bool isFrame, bool isGpu, float frameMs)
+    {
+        const eng::PassStats::History& history = *series.pHistory;
+
+        ImGui::TextColored(series.color, "%s", series.pName);
+
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 2.f);
+        ImGui::Text("%.2f ms", history.avg);
+        ImGui::PopFont();
+
+        ImGui::TextDisabled("min");
+        ImGui::SameLine();
+        ImGui::Text("%.2f", history.min);
+
+        ImGui::TextDisabled("max");
+        ImGui::SameLine();
+        ImGui::Text("%.2f", history.max);
+
+        if (!isFrame) {
+            ImGui::TextDisabled("frame");
+            ImGui::SameLine();
+            ImGui::Text("%.1f%%", GetFrameShare(history.avg, frameMs) * 100.f);
+        } else if (!isGpu) {
+            ImGui::TextDisabled("fps");
+            ImGui::SameLine();
+            ImGui::Text("%.1f", history.avg > 0.f ? 1000.f / history.avg : 0.f);
+        }
+    }
+
+
+    // The frame's passes as one bar. Hovering a pass shows its timing, clicking plots it.
+    static void DrawFrameShareBar(const eng::PassStats& stats, bool isGpu, float frameMs, PassStatsTabState& state)
+    {
+        const float width = glm::max(ImGui::GetContentRegionAvail().x, 1.f);
+        const float height = ImGui::GetFontSize() * 0.9f;
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+
+        const bool isPressed = ImGui::InvisibleButton("##FrameShare", ImVec2(width, height));
+        const bool isHovered = ImGui::IsItemHovered();
+
+        ImDrawList* pDrawList = ImGui::GetWindowDrawList();
+        pDrawList->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), ImGui::GetColorU32(ImGuiCol_FrameBg));
+
+        if (frameMs <= 0.f) {
+            return;
+        }
+
+        const float mouseX = ImGui::GetIO().MousePos.x;
+        const float maxX = pos.x + width;
+
+        uint64_t hoveredKey = 0;
+        float x = pos.x;
+
+        for (uint64_t key : GetFrameLevelKeys(stats)) {
+            const eng::PassStats::Node* pNode = stats.FindNode(key);
+            CORE_ASSERT(pNode != nullptr);
+
+            const float segmentWidth = width * GetFrameShare(GetPassHistory(*pNode, isGpu).avg, frameMs);
+
+            if (segmentWidth <= 0.f || x >= maxX) {
+                continue;
+            }
+
+            const float segmentEndX = glm::min(x + segmentWidth, maxX);
+            // A 1 pixel gap keeps neighbouring passes apart
+            const float fillEndX = segmentEndX - x > 3.f ? segmentEndX - 1.f : segmentEndX;
+
+            const ImVec2 segmentMin(x, pos.y);
+            const ImVec2 segmentMax(fillEndX, pos.y + height);
+
+            pDrawList->AddRectFilled(segmentMin, segmentMax, MarkerColorToU32(pNode->color));
+
+            const bool isSegmentHovered = isHovered && mouseX >= x && mouseX < segmentEndX;
+
+            if (isSegmentHovered) {
+                hoveredKey = key;
+            }
+
+            if (isSegmentHovered || key == state.selectedKey) {
+                pDrawList->AddRect(segmentMin, segmentMax, ImGui::GetColorU32(ImGuiCol_Text));
+            }
+
+            x = segmentEndX;
+        }
+
+        if (hoveredKey == 0) {
+            return;
+        }
+
+        const eng::PassStats::Node* pHoveredNode = stats.FindNode(hoveredKey);
+        const float hoveredMs = GetPassHistory(*pHoveredNode, isGpu).avg;
+
+        ImGui::SetTooltip("%s\n%.2f ms | %.1f%% of frame\nClick to plot it", pHoveredNode->name.c_str(), hoveredMs,
+            GetFrameShare(hoveredMs, frameMs) * 100.f);
+
+        if (isPressed) {
+            state.Select(hoveredKey);
+        }
+    }
+
+
+    static void DrawFrameTotals(const eng::PipelineStats& stats, double renderPixelCount)
+    {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float rightX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        const float valueSpacing = style.ItemSpacing.x * 2.f;
+
+        ImGui::TextDisabled("FRAME TOTALS");
+
+        // Wraps to the next line if the value doesn't fit
+        const auto DrawValue = [&](const char* pLabel, const char* pValue) {
+            const float width = ImGui::CalcTextSize(pLabel).x + style.ItemInnerSpacing.x + ImGui::CalcTextSize(pValue).x;
+
+            if (ImGui::GetItemRectMax().x + valueSpacing + width <= rightX) {
+                ImGui::SameLine(0.f, valueSpacing);
+            }
+
+            ImGui::TextDisabled("%s", pLabel);
+            ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+            ImGui::TextUnformatted(pValue);
+        };
+
+        const auto FormatTotal = [](uint64_t count) {
+            std::array<char, 16> text = FormatCount(count);
+
+            if (count == 0) {
+                snprintf(text.data(), text.size(), "-");
+            }
+
+            return text;
+        };
+
+        const uint64_t fsInvocations = stats[eng::PIPELINE_STAT_FS_INVOCATIONS];
+
+        std::array<char, 16> psPerPixel = {};
+        snprintf(psPerPixel.data(), psPerPixel.size(), "%.2f", renderPixelCount > 0.0 ? static_cast<double>(fsInvocations) / renderPixelCount : 0.0);
+
+        DrawValue("prims",      FormatTotal(stats[eng::PIPELINE_STAT_IA_PRIMITIVES]).data());
+        DrawValue("clip prims", FormatTotal(stats[eng::PIPELINE_STAT_CLIPPING_PRIMITIVES]).data());
+        DrawValue("vs inv",     FormatTotal(stats[eng::PIPELINE_STAT_VS_INVOCATIONS]).data());
+        DrawValue("ps inv",     FormatTotal(fsInvocations).data());
+        DrawValue("ps/px",      fsInvocations != 0 ? psPerPixel.data() : "-");
+        DrawValue("cs inv",     FormatTotal(stats[eng::PIPELINE_STAT_CS_INVOCATIONS]).data());
+    }
+
+
+    // The list title, the sort key buttons and the name filter
+    static void DrawListControls(const char* pTitle, std::span<const SortKeyDesc> sortKeys, SortSpec& sortSpec, ImGuiTextFilter& filter,
+        const char* pFilterHint, const char* pFilterTooltip)
+    {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float groupSpacing = style.ItemSpacing.x * 3.f;
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", pTitle);
+
+        ImGui::SameLine(0.f, groupSpacing);
+        ImGui::TextDisabled("Sort");
+
+        for (uint32_t key = 0; key < static_cast<uint32_t>(sortKeys.size()); ++key) {
+            const SortKeyDesc& keyDesc = sortKeys[key];
+
+            ImGui::SameLine();
+
+            if (DrawToggleButton(keyDesc.pName, key == sortSpec.key) && key != sortSpec.key) {
+                sortSpec.key = key;
+                sortSpec.isDescending = keyDesc.isDescendingByDefault;
+            }
+
+            if (keyDesc.hasColumn) {
+                ImGui::SetItemTooltip("Click the sorted column's header to flip the sort direction");
+            }
+        }
+
+        // The filter goes to the next line if it doesn't fit
+        const float clearButtonWidth = ImGui::CalcTextSize("Clear").x + style.FramePadding.x * 2.f;
+        const float minFilterWidth = ImGui::GetFontSize() * 10.f;
+        const float maxFilterWidth = ImGui::GetFontSize() * 20.f;
+
+        ImGui::SameLine(0.f, groupSpacing);
+
+        if (ImGui::GetContentRegionAvail().x < minFilterWidth + style.ItemSpacing.x + clearButtonWidth) {
+            ImGui::NewLine();
+        }
+
+        const float filterWidth = ImGui::GetContentRegionAvail().x - style.ItemSpacing.x - clearButtonWidth;
+        ImGui::SetNextItemWidth(glm::clamp(filterWidth, minFilterWidth, maxFilterWidth));
+
+        if (ImGui::InputTextWithHint("##Filter", pFilterHint, filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf))) {
+            filter.Build();
+        }
+
+        ImGui::SetItemTooltip("%s", pFilterTooltip);
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!filter.IsActive());
+
+        if (ImGui::Button("Clear")) {
+            filter.Clear();
+        }
+
+        ImGui::EndDisabled();
+    }
+
+
+    static void SetupStatsTableColumns(std::span<const StatsColumnDesc> columns)
+    {
+        const float fontSize = ImGui::GetFontSize();
+
+        for (const StatsColumnDesc& desc : columns) {
+            if (desc.flags & ImGuiTableColumnFlags_WidthStretch) {
+                ImGui::TableSetupColumn(desc.pName, desc.flags);
+                continue;
+            }
+
+            float width = glm::max(ImGui::CalcTextSize(desc.pName).x, desc.minWidthInFontSizes * fontSize);
+
+            if (desc.pWidthSample != nullptr) {
+                width = glm::max(width, ImGui::CalcTextSize(desc.pWidthSample).x);
+            }
+
+            // Room for the sort arrow
+            if (desc.isSortable) {
+                width += fontSize;
+            }
+
+            ImGui::TableSetupColumn(desc.pName, desc.flags, width);
+        }
+    }
+
+
+    // Replaces ImGui::TableHeadersRow(): the sort key is chosen with the buttons, the sorted column's header flips its direction.
+    // sortColumn is -1 if no column is sorted.
+    static void DrawStatsHeaderRow(std::span<const StatsColumnDesc> columns, int32_t sortColumn, bool& isDescending)
+    {
         ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
 
-        for (int32_t column = 0; column < PASS_STATS_COLUMN_COUNT; ++column) {
+        for (int32_t column = 0; column < static_cast<int32_t>(columns.size()); ++column) {
             if (!ImGui::TableSetColumnIndex(column)) {
                 continue;
             }
@@ -8794,12 +9470,14 @@ namespace DbgUI
 
             if (column == sortColumn) {
                 if (ImGui::IsItemClicked()) {
-                    sortSpec.isDescending = !sortSpec.isDescending;
+                    isDescending = !isDescending;
                 }
 
-                ImGui::SetItemTooltip("Click to flip the sort direction");
+                ImGui::SetItemTooltip("%s\nClick to flip the sort direction", columns[column].pTooltip);
 
-                DrawSortArrow(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), sortSpec.isDescending);
+                DrawSortArrow(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), isDescending);
+            } else {
+                ImGui::SetItemTooltip("%s", columns[column].pTooltip);
             }
 
             ImGui::PopID();
@@ -8807,23 +9485,51 @@ namespace DbgUI
     }
 
 
-    static void DrawPassStatsRows(std::span<const uint64_t> keys, bool isGpu, PassStatsTabState& state, bool isRootLevel)
+    static void DrawPassPipelineStatsCells(const eng::PassStats::Node& node, double renderPixelCount)
     {
-        const PassStatsSortSpec& sortSpec = state.sortSpec;
+        for (int32_t column = PASS_STATS_COLUMN_FIRST_PIPELINE_STAT; column < PASS_STATS_COLUMN_COUNT; ++column) {
+            if (!ImGui::TableNextColumn()) {
+                continue;
+            }
 
+            if (!node.isPipelineStatsValid) {
+                ImGui::TextDisabled("n/a");
+                ImGui::SetItemTooltip("A boundary of the pass is inside a render pass, where pipeline statistics queries can't be split.\n"
+                    "Its statistics are counted in its parent's.");
+                continue;
+            }
+
+            const uint64_t count = node.pipelineStats[GetColumnPipelineStat(column)];
+
+            if (column == PASS_STATS_COLUMN_PS_PER_PIXEL) {
+                DrawPerPixelText(count, renderPixelCount);
+            } else {
+                DrawCountText(count);
+            }
+        }
+    }
+
+
+    static void DrawPassStatsRows(const PassRowsContext& ctx, std::span<const uint64_t> keys, uint32_t depth)
+    {
         struct Row
         {
             uint64_t key;
             const eng::PassStats::Node* pNode;
         };
 
-        const eng::PassStats& stats = TM_PROFILER.GetPassStats();
+        PassStatsTabState& state = *ctx.pState;
+        const SortSpec& sortSpec = state.sortSpec;
 
         std::vector<Row> rows;
         rows.reserve(keys.size());
 
         for (uint64_t key : keys) {
-            const eng::PassStats::Node* pNode = stats.FindNode(key);
+            if (ctx.pFilterResult != nullptr && !ctx.pFilterResult->visibleKeys.contains(key)) {
+                continue;
+            }
+
+            const eng::PassStats::Node* pNode = ctx.pStats->FindNode(key);
             CORE_ASSERT(pNode != nullptr);
 
             rows.push_back(Row{ key, pNode });
@@ -8832,177 +9538,1026 @@ namespace DbgUI
         if (sortSpec.key != PASS_STATS_SORT_KEY_EXECUTION_ORDER) {
             std::stable_sort(rows.begin(), rows.end(), [&](const Row& lhs, const Row& rhs) {
                 return sortSpec.isDescending
-                    ? PassStatsLess(*rhs.pNode, *lhs.pNode, isGpu, sortSpec.key)
-                    : PassStatsLess(*lhs.pNode, *rhs.pNode, isGpu, sortSpec.key);
+                    ? PassStatsLess(*rhs.pNode, *lhs.pNode, ctx.isGpu, sortSpec.key)
+                    : PassStatsLess(*lhs.pNode, *rhs.pNode, ctx.isGpu, sortSpec.key);
             });
         }
 
         for (const Row& row : rows) {
             const uint64_t key = row.key;
             const eng::PassStats::Node& node = *row.pNode;
-            const eng::PassStats::History& history = GetPassHistory(node, isGpu);
+            const eng::PassStats::History& history = GetPassHistory(node, ctx.isGpu);
+
+            const ImU32 color = MarkerColorToU32(node.color);
+            const float share = GetFrameShare(history.avg, ctx.frameMs);
 
             const bool isLeaf = node.children.empty();
+            // Root passes wrap the frame: they would always be hot
+            const bool isHot = depth > 0 && share >= PERF_HOT_PASS_SHARE;
 
             ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
-            flags |= isRootLevel ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+            flags |= depth == 0 ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
             flags |= isLeaf ? (ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen) : ImGuiTreeNodeFlags_None;
             flags |= key == state.selectedKey ? ImGuiTreeNodeFlags_Selected : ImGuiTreeNodeFlags_None;
 
             ImGui::TableNextRow();
-            ImGui::TableNextColumn();
+            ImGui::TableSetColumnIndex(PASS_STATS_COLUMN_NAME);
 
-            ImGui::PushStyleColor(ImGuiCol_Text, MarkerColorToImGui(node.color));
-            const bool isOpen = ImGui::TreeNodeEx(reinterpret_cast<void*>(static_cast<uintptr_t>(key)), flags, "%s", node.name.c_str());
-            ImGui::PopStyleColor();
-
-            if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
-                state.selectedKey = key == state.selectedKey ? 0 : key;
-                state.ResetPlotAutoFit();
+            if (ctx.pFilterResult != nullptr && ctx.pFilterResult->openKeys.contains(key)) {
+                ImGui::SetNextItemOpen(true);
             }
 
-            ImGui::TableNextColumn();
-            ImGui::Text("%.2f", history.avg);
-            ImGui::TableNextColumn();
-            ImGui::Text("%.2f", history.min);
-            ImGui::TableNextColumn();
-            ImGui::Text("%.2f", history.max);
+            // The label is drawn after the node to put the pass marker before it
+            const bool isOpen = ImGui::TreeNodeEx(reinterpret_cast<void*>(static_cast<uintptr_t>(key)), flags, "%s", "");
+
+            if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+                state.Select(key);
+            }
+
+            ImGui::SameLine(0.f, 0.f);
+            DrawMarkedText(node.name.c_str(), color, !isLeaf);
+
+            if (!isLeaf) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%zu", node.children.size());
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawShareBar(share, color);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                if (isHot) {
+                    ImGui::TextColored(PERF_HOT_PASS_COLOR, "%.2f", history.avg);
+                } else {
+                    ImGui::Text("%.2f", history.avg);
+                }
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("%.2f", history.max);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("%.1f%%", share * 100.f);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawSparkline(history, color);
+            }
+
+            if (ctx.hasPipelineStats) {
+                DrawPassPipelineStatsCells(node, ctx.renderPixelCount);
+            }
 
             if (isOpen && !isLeaf) {
-                DrawPassStatsRows(node.children, isGpu, state, false);
+                DrawPassStatsRows(ctx, node.children, depth + 1);
                 ImGui::TreePop();
             }
         }
     }
 
 
-    static void DrawPassHistoryPlot(const eng::PassStats::Node& node, bool isGpu, PassStatsTabState& state)
+    static void DrawPassStatsTable(const PassRowsContext& ctx)
     {
-        static constexpr float PLOT_HEIGHT = 150.f;
-        static constexpr double MAX_PLOT_MS = 10'000.0;     // zoom out limit of the Y axis
-        static constexpr double FIT_PADDING = 0.1;          // part of the fitted range added below and above it
-        static constexpr double MIN_FIT_PADDING_MS = 0.001; // keeps a constant timing off the plot borders
-        static constexpr ImVec4 AVG_LINE_COLOR(1.f, 1.f, 1.f, 0.6f);
+        static constexpr float TABLE_ROW_COUNT = 18.f;
+        // No horizontal scrolling: columns shrink to stay visible when the window is narrow
+        static constexpr ImGuiTableFlags TABLE_FLAGS = ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable | ImGuiTableFlags_RowBg |
+            ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_ScrollY;
 
-        const eng::PassStats::History& history = GetPassHistory(node, isGpu);
-        const ImVec4 passColor = MarkerColorToImGui(node.color);
+        const int32_t columnCount = ctx.hasPipelineStats ? PASS_STATS_COLUMN_COUNT : PASS_STATS_COLUMN_FIRST_PIPELINE_STAT;
+        const ImVec2 tableSize(0.f, ImGui::GetTextLineHeightWithSpacing() * TABLE_ROW_COUNT);
 
-        ImGui::TextColored(passColor, "%s", node.name.c_str());
-        ImGui::SameLine();
-        ImGui::Text("avg %.2f ms | min %.2f ms | max %.2f ms", history.avg, history.min, history.max);
-
-        if (ImGui::Checkbox("Auto-fit", &state.isPlotAutoFit) && state.isPlotAutoFit) {
-            state.ResetPlotAutoFit();
+        if (!ImGui::BeginTable(ctx.isGpu ? "##GpuPasses" : "##CpuPasses", columnCount, TABLE_FLAGS, tableSize)) {
+            return;
         }
 
-        ImGui::SetItemTooltip("Fit the plot to the lowest and highest timings since the pass was selected or auto-fit was enabled.\n"
-            "Mouse wheel zooms, left drag pans, right drag zooms to a region: they turn auto-fit off.");
+        const std::span<const StatsColumnDesc> columns = std::span<const StatsColumnDesc>(PASS_STATS_COLUMNS).first(static_cast<size_t>(columnCount));
 
-        if (state.isPlotAutoFit && history.count > 0) {
-            if (state.hasPlotFitRange) {
-                state.plotFitMinMs = glm::min(state.plotFitMinMs, history.min);
-                state.plotFitMaxMs = glm::max(state.plotFitMaxMs, history.max);
-            } else {
-                state.plotFitMinMs = history.min;
-                state.plotFitMaxMs = history.max;
-                state.hasPlotFitRange = true;
-            }
-        }
+        SetupStatsTableColumns(columns);
+        ImGui::TableSetupScrollFreeze(0, 1);
 
-        if (ImPlot::BeginPlot("##PassHistory", ImVec2(-1.f, PLOT_HEIGHT), ImPlotFlags_NoLegend | ImPlotFlags_NoMenus)) {
-            ImPlot::SetupAxes("Frames", "ms", ImPlotAxisFlags_NoTickLabels, ImPlotAxisFlags_None);
-            ImPlot::SetupAxisLimitsConstraints(ImAxis_X1, 0.0, static_cast<double>(eng::PassStats::HISTORY_SIZE));
-            ImPlot::SetupAxisLimitsConstraints(ImAxis_Y1, 0.0, MAX_PLOT_MS);
+        SortSpec& sortSpec = ctx.pState->sortSpec;
+        DrawStatsHeaderRow(columns, GetPassStatsSortColumn(sortSpec.key), sortSpec.isDescending);
+        DrawPassStatsRows(ctx, ctx.pStats->GetRootKeys(), 0);
 
-            if (state.isPlotAutoFit && state.hasPlotFitRange) {
-                const double fitMin = static_cast<double>(state.plotFitMinMs);
-                const double fitMax = static_cast<double>(state.plotFitMaxMs);
-                const double padding = glm::max((fitMax - fitMin) * FIT_PADDING, MIN_FIT_PADDING_MS);
-
-                ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(eng::PassStats::HISTORY_SIZE), ImPlotCond_Always);
-                ImPlot::SetupAxisLimits(ImAxis_Y1, glm::max(fitMin - padding, 0.0), fitMax + padding, ImPlotCond_Always);
-            }
-
-            ImPlotSpec lineSpec;
-            lineSpec.LineColor = passColor;
-            lineSpec.Offset = history.count == eng::PassStats::HISTORY_SIZE ? static_cast<int>(history.head) : 0;
-            ImPlot::PlotLine(node.name.c_str(), history.samples.data(), static_cast<int>(history.count), 1.0, 0.0, lineSpec);
-
-            ImPlotSpec avgSpec;
-            avgSpec.LineColor = AVG_LINE_COLOR;
-            avgSpec.Flags = ImPlotInfLinesFlags_Horizontal;
-            ImPlot::PlotInfLines("Avg", &history.avg, 1, avgSpec);
-
-            const bool isHovered = ImPlot::IsPlotHovered() || ImPlot::IsAxisHovered(ImAxis_X1) || ImPlot::IsAxisHovered(ImAxis_Y1);
-            const bool isZooming = ImGui::GetIO().MouseWheel != 0.f;
-            const bool isDragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left) || ImGui::IsMouseDragging(ImGuiMouseButton_Right);
-
-            if (isHovered && (isZooming || isDragging)) {
-                state.isPlotAutoFit = false;
-            }
-
-            ImPlot::EndPlot();
-        }
+        ImGui::EndTable();
     }
 
 
     static void DrawPassStats(bool isGpu, PassStatsTabState& state)
     {
-        static constexpr float TABLE_ROW_COUNT = 16.f;
-        static constexpr ImGuiTableFlags TABLE_FLAGS = ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersV |
-            ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_ScrollY;
+        static constexpr float PLOT_LINE_COUNT = 7.f;
 
         const eng::PassStats& stats = TM_PROFILER.GetPassStats();
 
+        const eng::PassStats::History& frameHistory = isGpu ? stats.GetGpuFrameTimeHistory() : stats.GetCpuFrameTimeHistory();
+        const float frameMs = frameHistory.avg;
+
+        // Pipeline statistics are GPU work counts of the passes, so both tabs show them
+        const bool hasPipelineStats = TM_PROFILER.IsPipelineStatsSupported();
+        const double renderPixelCount = static_cast<double>(s_pWnd->GetWidth()) * static_cast<double>(s_pWnd->GetHeight());
+
         const eng::PassStats::Node* pSelectedNode = state.selectedKey != 0 ? stats.FindNode(state.selectedKey) : nullptr;
 
-        if (pSelectedNode != nullptr) {
-            DrawPassHistoryPlot(*pSelectedNode, isGpu, state);
-        } else {
+        if (pSelectedNode == nullptr) {
             state.selectedKey = 0;
         }
 
-        DrawPassStatsSortControls(state.sortSpec);
+        PlotSeries series = {};
 
-        const ImVec2 tableSize = ImVec2(0.f, ImGui::GetTextLineHeightWithSpacing() * TABLE_ROW_COUNT);
+        if (pSelectedNode != nullptr) {
+            series.pName = pSelectedNode->name.c_str();
+            series.pHistory = &GetPassHistory(*pSelectedNode, isGpu);
+            series.color = MarkerColorToImGui(pSelectedNode->color);
+        } else {
+            series.pName = isGpu ? "GPU frame" : "CPU frame";
+            series.pHistory = &frameHistory;
+            series.color = isGpu ? PERF_GPU_FRAME_COLOR : PERF_CPU_FRAME_COLOR;
+        }
 
-        if (ImGui::BeginTable("##PassStats", PASS_STATS_COLUMN_COUNT, TABLE_FLAGS, tableSize)) {
-            // Room for the header label and the sort arrow
-            const float timeColumnWidth = ImGui::CalcTextSize("Avg (ms)").x + ImGui::GetFontSize();
+        if (ImGui::BeginTable("##Summary", 2, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("##Numbers", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 10.f);
+            ImGui::TableSetupColumn("##Plot", ImGuiTableColumnFlags_WidthStretch);
 
-            ImGui::TableSetupColumn("Pass", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoHide);
-            ImGui::TableSetupColumn("Avg (ms)", ImGuiTableColumnFlags_WidthFixed, timeColumnWidth);
-            ImGui::TableSetupColumn("Min (ms)", ImGuiTableColumnFlags_WidthFixed, timeColumnWidth);
-            ImGui::TableSetupColumn("Max (ms)", ImGuiTableColumnFlags_WidthFixed, timeColumnWidth);
-            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableNextRow();
 
-            DrawPassStatsHeaderRow(state.sortSpec);
+            ImGui::TableNextColumn();
+            DrawPlottedSeriesSummary(series, pSelectedNode == nullptr, isGpu, frameMs);
 
-            DrawPassStatsRows(stats.GetRootKeys(), isGpu, state, true);
+            ImGui::TableNextColumn();
+            DrawHistoryPlot(series, PASS_HISTORY_PLOT_DESC, state.plotFit, ImGui::GetTextLineHeightWithSpacing() * PLOT_LINE_COUNT);
 
             ImGui::EndTable();
+        }
+
+        DrawFrameShareBar(stats, isGpu, frameMs, state);
+
+        if (hasPipelineStats && stats.IsFramePipelineStatsValid()) {
+            DrawFrameTotals(stats.GetFramePipelineStats(), renderPixelCount);
+        }
+
+        ImGui::Spacing();
+
+        DrawListControls("PASSES", PASS_STATS_SORT_KEYS, state.sortSpec, state.filter, "Filter passes...",
+            "Comma separated names, '-' excludes: \"csm,-depth\"");
+
+        PassFilterResult filterResult;
+
+        if (state.filter.IsActive()) {
+            for (uint64_t key : stats.GetRootKeys()) {
+                CollectFilteredPasses(stats, key, state.filter, false, filterResult);
+            }
+        }
+
+        PassRowsContext ctx = {};
+        ctx.pStats = &stats;
+        ctx.pState = &state;
+        ctx.pFilterResult = state.filter.IsActive() ? &filterResult : nullptr;
+        ctx.renderPixelCount = renderPixelCount;
+        ctx.frameMs = frameMs;
+        ctx.isGpu = isGpu;
+        ctx.hasPipelineStats = hasPipelineStats;
+
+        DrawPassStatsTable(ctx);
+    }
+
+
+    enum GpuResourceKind : uint32_t
+    {
+        GPU_RESOURCE_KIND_TEXTURE,
+        GPU_RESOURCE_KIND_BUFFER,
+
+        GPU_RESOURCE_KIND_COUNT,
+    };
+
+    enum GpuResourceColumn : int32_t
+    {
+        GPU_RESOURCE_COLUMN_NAME,
+        GPU_RESOURCE_COLUMN_SHARE,
+        GPU_RESOURCE_COLUMN_SIZE,
+        GPU_RESOURCE_COLUMN_PERCENT,
+        GPU_RESOURCE_COLUMN_MEMORY,
+        GPU_RESOURCE_COLUMN_DETAILS,
+
+        GPU_RESOURCE_COLUMN_COUNT,
+    };
+
+    enum GpuResourceSortKey : uint32_t
+    {
+        GPU_RESOURCE_SORT_KEY_SIZE,
+        GPU_RESOURCE_SORT_KEY_NAME,
+
+        GPU_RESOURCE_SORT_KEY_COUNT,
+    };
+
+    enum MemoryHeapColumn : int32_t
+    {
+        MEMORY_HEAP_COLUMN_NAME,
+        MEMORY_HEAP_COLUMN_USAGE_BAR,
+        MEMORY_HEAP_COLUMN_USAGE,
+        MEMORY_HEAP_COLUMN_BUDGET,
+        MEMORY_HEAP_COLUMN_PERCENT,
+        MEMORY_HEAP_COLUMN_BLOCKS,
+        MEMORY_HEAP_COLUMN_ALLOCATIONS,
+        MEMORY_HEAP_COLUMN_ALLOCATED,
+        MEMORY_HEAP_COLUMN_FREE_IN_BLOCKS,
+        MEMORY_HEAP_COLUMN_OUTSIDE_ALLOCATOR,
+
+        MEMORY_HEAP_COLUMN_COUNT,
+    };
+
+
+    static constexpr StatsColumnDesc GPU_RESOURCE_COLUMNS[] = {
+        { "Resource", "Right-click a header to show or hide columns",             nullptr,           0.f, ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoHide, true },
+        { "Share",    "Size relative to all the listed resources",                nullptr,           5.f, ImGuiTableColumnFlags_WidthFixed,   false },
+        { "Size",     "Allocated memory",                                         "000.0 MB",        0.f, ImGuiTableColumnFlags_WidthFixed,   true },
+        { "%",        "Size relative to all the listed resources",                "100.0%",          0.f, ImGuiTableColumnFlags_WidthFixed,   false },
+        { "Memory",   "Memory type of the allocation",                            "System (cached)", 0.f, ImGuiTableColumnFlags_WidthFixed,   false },
+        { "Details",  "Texture extent, format, mips and layers or buffer usage",  nullptr,           0.f, ImGuiTableColumnFlags_WidthStretch, false },
+    };
+    static_assert(_countof(GPU_RESOURCE_COLUMNS) == GPU_RESOURCE_COLUMN_COUNT);
+
+
+    static constexpr StatsColumnDesc MEMORY_HEAP_COLUMNS[] = {
+        { "Heap",              "Memory heap of the device, hover it for its size",                         "Heap 0: System", 0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Usage",             "Used memory relative to the budget",                                       nullptr,          0.f, ImGuiTableColumnFlags_WidthStretch, false },
+        { "Used",              "Memory the process uses in the heap",                                      "000.0 MB",       0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Budget",            "Memory the process can use in the heap without hurting performance or stability", "000.00 GB", 0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "%",                 "Used memory relative to the budget",                                       "100.0%",         0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Blocks",            "Device memory blocks of the allocator, dedicated allocations included",    "0000",           0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Allocations",       "Allocations made by the allocator",                                        "0000",           0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Allocated",         "Memory of the allocator's allocations",                                    "000.0 MB",       0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Free in blocks",    "Memory of the allocator's blocks not taken by allocations",                "000.0 MB",       0.f, ImGuiTableColumnFlags_WidthFixed, false },
+        { "Outside allocator", "Used memory not allocated by the allocator: swapchain images, ImGui and Tracy resources, driver internals",
+                               "000.0 MB", 0.f, ImGuiTableColumnFlags_WidthFixed, false },
+    };
+    static_assert(_countof(MEMORY_HEAP_COLUMNS) == MEMORY_HEAP_COLUMN_COUNT);
+
+
+    static constexpr SortKeyDesc GPU_RESOURCE_SORT_KEYS[] = {
+        { "By size", true, true },
+        { "Name",    false, true },
+    };
+    static_assert(_countof(GPU_RESOURCE_SORT_KEYS) == GPU_RESOURCE_SORT_KEY_COUNT);
+
+
+    static constexpr const char* GPU_RESOURCE_KIND_NAMES[] = {
+        "Textures",
+        "Buffers",
+    };
+    static_assert(_countof(GPU_RESOURCE_KIND_NAMES) == GPU_RESOURCE_KIND_COUNT);
+
+
+    static constexpr ImVec4 MEMORY_VRAM_USAGE_COLOR(0.75f, 0.55f, 1.f, 1.f);
+    static constexpr ImVec4 MEMORY_TEXTURES_COLOR(0.95f, 0.6f, 0.3f, 1.f);
+    static constexpr ImVec4 MEMORY_BUFFERS_COLOR(0.4f, 0.7f, 1.f, 1.f);
+    static constexpr ImVec4 MEMORY_OTHER_ALLOCATIONS_COLOR(0.45f, 0.8f, 0.75f, 1.f);
+    static constexpr ImVec4 MEMORY_FREE_IN_BLOCKS_COLOR(0.5f, 0.5f, 0.55f, 1.f);
+    static constexpr ImVec4 MEMORY_OUTSIDE_ALLOCATOR_COLOR(0.85f, 0.4f, 0.6f, 1.f);
+    static constexpr ImVec4 MEMORY_LOW_USAGE_COLOR(0.35f, 0.8f, 0.45f, 1.f);
+    static constexpr ImVec4 MEMORY_HIGH_USAGE_COLOR(0.95f, 0.3f, 0.3f, 1.f);
+
+    static constexpr ImVec4 GPU_RESOURCE_KIND_COLORS[] = {
+        MEMORY_TEXTURES_COLOR,
+        MEMORY_BUFFERS_COLOR,
+    };
+    static_assert(_countof(GPU_RESOURCE_KIND_COLORS) == GPU_RESOURCE_KIND_COUNT);
+
+    // The VRAM usage is sampled at this period rather than every frame, so its plot covers a longer time
+    static constexpr float MEMORY_SAMPLE_PERIOD_SEC = 0.25f;
+
+    static constexpr HistoryPlotDesc MEMORY_HISTORY_PLOT_DESC = {
+        "dashed = avg | double-click to re-fit", "%.0f", "%.1f MB", "s", MEMORY_SAMPLE_PERIOD_SEC, 1024.0 * 1024.0, 16.0 };
+
+    static constexpr double BYTES_PER_KB = 1024.0;
+    static constexpr double BYTES_PER_MB = 1024.0 * BYTES_PER_KB;
+    static constexpr double BYTES_PER_GB = 1024.0 * BYTES_PER_MB;
+
+
+    struct GpuResourceRow
+    {
+        std::string name;
+
+        VkDeviceSize size;
+        uint32_t memoryTypeIndex;
+
+        // Textures only
+        VkExtent3D extent;
+        VkFormat format;
+        uint32_t mipCount;
+        uint32_t layerCount;
+
+        // Buffers only
+        bool isConstantBuffer;
+        bool isStorageBuffer;
+        bool isIndexBuffer;
+        bool isDescriptorBuffer;
+        bool isPersistentlyMapped;
+    };
+
+
+    struct MemoryTabState
+    {
+        ImGuiTextFilter filter;
+
+        SortSpec sortSpec = { GPU_RESOURCE_SORT_KEY_SIZE, true };
+        PlotFitState plotFit;
+
+        // Rebuilt every frame the tab is drawn. Kept between frames to reuse their memory.
+        std::array<std::vector<GpuResourceRow>, GPU_RESOURCE_KIND_COUNT> resources;
+        std::array<std::vector<uint32_t>, GPU_RESOURCE_KIND_COUNT> visibleResourceIndices;
+        std::array<VkDeviceSize, GPU_RESOURCE_KIND_COUNT> resourceBytes = {};
+    };
+
+
+    // Sampled all the time, so the history is there when the tab is opened
+    struct MemoryHistory
+    {
+        eng::PassStats::History vramUsageMb;
+        std::chrono::steady_clock::time_point lastSampleTime = {};
+        float peakVramUsageMb = 0.f;
+    };
+
+    static MemoryHistory s_memoryHistory;
+
+
+    struct MemoryBarSegment
+    {
+        const char* pName;
+        VkDeviceSize bytes;
+        ImVec4 color;
+    };
+
+
+    static float GetRatio(VkDeviceSize value, VkDeviceSize total)
+    {
+        return total > 0 ? static_cast<float>(static_cast<double>(value) / static_cast<double>(total)) : 0.f;
+    }
+
+
+    static VkDeviceSize GetPositiveDiff(VkDeviceSize lhs, VkDeviceSize rhs)
+    {
+        return lhs > rhs ? lhs - rhs : 0;
+    }
+
+
+    // 1234567 -> "1.2 MB"
+    static std::array<char, 16> FormatBytes(VkDeviceSize bytes)
+    {
+        std::array<char, 16> text = {};
+        const double value = static_cast<double>(bytes);
+
+        if (value >= BYTES_PER_GB) {
+            snprintf(text.data(), text.size(), "%.2f GB", value / BYTES_PER_GB);
+        } else if (value >= BYTES_PER_MB) {
+            snprintf(text.data(), text.size(), "%.1f MB", value / BYTES_PER_MB);
+        } else if (value >= BYTES_PER_KB) {
+            snprintf(text.data(), text.size(), "%.1f KB", value / BYTES_PER_KB);
+        } else {
+            snprintf(text.data(), text.size(), "%llu B", static_cast<unsigned long long>(bytes));
+        }
+
+        return text;
+    }
+
+
+    // Zero sizes are shown as a dimmed dash
+    static void DrawBytesText(VkDeviceSize bytes)
+    {
+        if (bytes == 0) {
+            ImGui::TextDisabled("-");
+        } else {
+            ImGui::TextUnformatted(FormatBytes(bytes).data());
         }
     }
 
 
-    static void DrawFrameStats()
+    // The largest device local heap
+    static uint32_t GetVramHeapIndex(const VkPhysicalDeviceMemoryProperties& memProps)
     {
-        const eng::PassStats& stats = TM_PROFILER.GetPassStats();
-        const eng::PassStats::History& frameTime = stats.GetFrameTimeHistory();
+        uint32_t vramHeapIdx = 0;
+        VkDeviceSize vramHeapSize = 0;
 
-        const float fps = frameTime.avg > 0.f ? 1000.f / frameTime.avg : 0.f;
+        for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i) {
+            const VkMemoryHeap& heap = memProps.memoryHeaps[i];
 
-        ImGui::Text("CPU: Frame: %.2f ms (min %.2f ms, max %.2f ms, %.1f FPS)", fps, frameTime.avg, frameTime.min, frameTime.max);
+            if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && heap.size > vramHeapSize) {
+                vramHeapIdx = i;
+                vramHeapSize = heap.size;
+            }
+        }
 
-        if (TM_PROFILER.IsGpuTimingSupported()) {
-            float gpuFrameMs = 0.f;
+        return vramHeapIdx;
+    }
 
-            for (uint64_t key : stats.GetRootKeys()) {
-                gpuFrameMs += stats.FindNode(key)->gpu.avg;
+
+    static const char* GetMemoryHeapName(VkMemoryHeapFlags flags)
+    {
+        return (flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 ? "VRAM" : "System";
+    }
+
+
+    static const char* GetMemoryTypeName(VkMemoryPropertyFlags flags)
+    {
+        const bool isDeviceLocal = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        const bool isHostVisible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+
+        if (isDeviceLocal) {
+            return isHostVisible ? "VRAM (mappable)" : "VRAM";
+        }
+
+        if (isHostVisible) {
+            return (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 ? "System (cached)" : "System";
+        }
+
+        return "Other";
+    }
+
+
+    static ImU32 GetBudgetUsageColor(float usage)
+    {
+        if (usage < 0.75f) {
+            return ImGui::ColorConvertFloat4ToU32(MEMORY_LOW_USAGE_COLOR);
+        }
+
+        return ImGui::ColorConvertFloat4ToU32(usage < 0.9f ? PERF_HOT_PASS_COLOR : MEMORY_HIGH_USAGE_COLOR);
+    }
+
+
+    static void UpdateMemoryHistory()
+    {
+        using Clock = std::chrono::steady_clock;
+
+        const Clock::time_point now = Clock::now();
+        const float secondsSinceSample = std::chrono::duration<float>(now - s_memoryHistory.lastSampleTime).count();
+
+        if (s_memoryHistory.vramUsageMb.count > 0 && secondsSinceSample < MEMORY_SAMPLE_PERIOD_SEC) {
+            return;
+        }
+
+        s_memoryHistory.lastSampleTime = now;
+
+        const VmaAllocator allocator = vkn::Allocator::Inst().Get();
+
+        // Makes the allocator refetch the heap budgets from VK_EXT_memory_budget
+        vmaSetCurrentFrameIndex(allocator, static_cast<uint32_t>(s_frameNumber));
+
+        std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets = {};
+        vmaGetHeapBudgets(allocator, budgets.data());
+
+        const VkDeviceSize vramUsage = budgets[GetVramHeapIndex(s_vkPhysDevice.GetMemoryProperties())].usage;
+        const float vramUsageMb = static_cast<float>(static_cast<double>(vramUsage) / BYTES_PER_MB);
+
+        s_memoryHistory.vramUsageMb.Push(vramUsageMb);
+        s_memoryHistory.peakVramUsageMb = glm::max(s_memoryHistory.peakVramUsageMb, vramUsageMb);
+    }
+
+
+    static void CollectGpuResources(MemoryTabState& state)
+    {
+        for (std::vector<GpuResourceRow>& rows : state.resources) {
+            rows.clear();
+        }
+
+        // The allocator knows each allocation's owner only as a tagged pointer: resource details come from the owner itself
+        vkn::Allocator::Inst().ForEachTrackedMemory([&state](VmaAllocation allocation, const vkn::MemoryOwner& owner) {
+            switch (owner.type) {
+                case vkn::MemoryOwner::Type::TEXTURE:
+                {
+                    const vkn::Texture& texture = *static_cast<const vkn::Texture*>(owner.pObject);
+                    const vkn::Memory& memory = texture.GetMemory();
+
+                    CORE_ASSERT_MSG(memory.Get() == allocation, "Tracked memory owner is stale: texture was moved without Memory::SetOwner()");
+
+                    GpuResourceRow& row = state.resources[GPU_RESOURCE_KIND_TEXTURE].emplace_back();
+                    row.name = texture.GetDebugName();
+                    row.size = memory.GetSize();
+                    row.memoryTypeIndex = memory.GetMemoryTypeIndex();
+                    row.extent = texture.GetSize();
+                    row.format = texture.GetFormat();
+                    row.mipCount = texture.GetMipCount();
+                    row.layerCount = texture.GetLayerCount();
+                    break;
+                }
+                case vkn::MemoryOwner::Type::BUFFER:
+                {
+                    const vkn::Buffer& buffer = *static_cast<const vkn::Buffer*>(owner.pObject);
+                    const vkn::Memory& memory = buffer.GetMemory();
+
+                    CORE_ASSERT_MSG(memory.Get() == allocation, "Tracked memory owner is stale: buffer was moved without Memory::SetOwner()");
+
+                    GpuResourceRow& row = state.resources[GPU_RESOURCE_KIND_BUFFER].emplace_back();
+                    row.name = buffer.GetDebugName();
+                    row.size = memory.GetSize();
+                    row.memoryTypeIndex = memory.GetMemoryTypeIndex();
+                    row.isConstantBuffer = buffer.IsConstantBuffer();
+                    row.isStorageBuffer = buffer.IsStorageBuffer();
+                    row.isIndexBuffer = buffer.IsIndexBuffer();
+                    row.isDescriptorBuffer = buffer.IsDescriptorBuffer();
+                    row.isPersistentlyMapped = buffer.IsPersistentlyMapped();
+                    break;
+                }
+                default:
+                    CORE_ASSERT_FAIL("Unknown memory owner kind: %u", static_cast<uint32_t>(owner.type));
+                    break;
+            }
+        });
+
+        for (uint32_t kind = 0; kind < GPU_RESOURCE_KIND_COUNT; ++kind) {
+            state.resourceBytes[kind] = 0;
+
+            for (const GpuResourceRow& row : state.resources[kind]) {
+                state.resourceBytes[kind] += row.size;
+            }
+        }
+    }
+
+
+    static void UpdateVisibleGpuResources(MemoryTabState& state)
+    {
+        const SortSpec& sortSpec = state.sortSpec;
+
+        for (uint32_t kind = 0; kind < GPU_RESOURCE_KIND_COUNT; ++kind) {
+            const std::vector<GpuResourceRow>& rows = state.resources[kind];
+            std::vector<uint32_t>& indices = state.visibleResourceIndices[kind];
+
+            indices.clear();
+
+            for (uint32_t i = 0; i < static_cast<uint32_t>(rows.size()); ++i) {
+                if (state.filter.PassFilter(rows[i].name.c_str())) {
+                    indices.push_back(i);
+                }
             }
 
-            ImGui::Text("GPU: Frame: %.3f ms", gpuFrameMs);
+            std::sort(indices.begin(), indices.end(), [&](uint32_t lhsIdx, uint32_t rhsIdx) {
+                const GpuResourceRow& lhs = rows[sortSpec.isDescending ? rhsIdx : lhsIdx];
+                const GpuResourceRow& rhs = rows[sortSpec.isDescending ? lhsIdx : rhsIdx];
+
+                // Names keep the order of equal sizes stable: the tracked resources come in no particular order
+                if (sortSpec.key == GPU_RESOURCE_SORT_KEY_SIZE && lhs.size != rhs.size) {
+                    return lhs.size < rhs.size;
+                }
+
+                return lhs.name < rhs.name;
+            });
         }
+    }
+
+
+    // The column whose header shows and flips the sort direction
+    static int32_t GetGpuResourceSortColumn(uint32_t sortKey)
+    {
+        switch (sortKey) {
+            case GPU_RESOURCE_SORT_KEY_SIZE: return GPU_RESOURCE_COLUMN_SIZE;
+            case GPU_RESOURCE_SORT_KEY_NAME: return GPU_RESOURCE_COLUMN_NAME;
+            default: return -1;
+        }
+    }
+
+
+    // "2048x2048 BC7_SRGB_BLOCK, 12 mips" for textures, "Storage, mapped" for buffers
+    static void FormatGpuResourceDetails(const GpuResourceRow& row, GpuResourceKind kind, std::span<char> outText)
+    {
+        CORE_ASSERT(!outText.empty());
+
+        size_t length = 0;
+
+        const auto Advance = [&](int writtenCount) {
+            if (writtenCount > 0) {
+                length = std::min(length + static_cast<size_t>(writtenCount), outText.size() - 1);
+            }
+        };
+
+        outText[0] = '\0';
+
+        if (kind == GPU_RESOURCE_KIND_TEXTURE) {
+            static constexpr std::string_view FORMAT_PREFIX = "VK_FORMAT_";
+
+            std::string_view format = string_VkFormat(row.format);
+
+            if (format.starts_with(FORMAT_PREFIX)) {
+                format.remove_prefix(FORMAT_PREFIX.size());
+            }
+
+            Advance(snprintf(outText.data(), outText.size(), "%ux%u", row.extent.width, row.extent.height));
+
+            if (row.extent.depth > 1) {
+                Advance(snprintf(outText.data() + length, outText.size() - length, "x%u", row.extent.depth));
+            }
+
+            Advance(snprintf(outText.data() + length, outText.size() - length, " %s", format.data()));
+
+            if (row.mipCount > 1) {
+                Advance(snprintf(outText.data() + length, outText.size() - length, ", %u mips", row.mipCount));
+            }
+
+            if (row.layerCount > 1) {
+                Advance(snprintf(outText.data() + length, outText.size() - length, ", %u layers", row.layerCount));
+            }
+
+            return;
+        }
+
+        const std::pair<bool, const char*> usages[] = {
+            { row.isConstantBuffer,     "Uniform" },
+            { row.isStorageBuffer,      "Storage" },
+            { row.isIndexBuffer,        "Index" },
+            { row.isDescriptorBuffer,   "Descriptor" },
+            { row.isPersistentlyMapped, "mapped" },
+        };
+
+        for (const auto& [hasUsage, pName] : usages) {
+            if (hasUsage) {
+                Advance(snprintf(outText.data() + length, outText.size() - length, "%s%s", length > 0 ? ", " : "", pName));
+            }
+        }
+    }
+
+
+    static void DrawMemorySummary(const VmaBudget& vramBudget)
+    {
+        ImGui::TextColored(MEMORY_VRAM_USAGE_COLOR, "VRAM usage");
+
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 2.f);
+        ImGui::TextUnformatted(FormatBytes(vramBudget.usage).data());
+        ImGui::PopFont();
+
+        ImGui::TextDisabled("budget");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(FormatBytes(vramBudget.budget).data());
+
+        ImGui::TextDisabled("used");
+        ImGui::SameLine();
+        ImGui::Text("%.1f%%", GetRatio(vramBudget.usage, vramBudget.budget) * 100.f);
+
+        ImGui::TextDisabled("peak");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(FormatBytes(static_cast<VkDeviceSize>(static_cast<double>(s_memoryHistory.peakVramUsageMb) * BYTES_PER_MB)).data());
+        ImGui::SetItemTooltip("Highest sampled usage since the start");
+
+        if (!s_isMemoryBudgetExtEnabled) {
+            ImGui::TextDisabled("(estimated)");
+            ImGui::SetItemTooltip("VK_EXT_memory_budget isn't supported: the usage counts the allocator's blocks only "
+                "and the budget is 80%% of the heap size");
+        }
+    }
+
+
+    // The bar is the budget: segments fill it in order, the rest is the free budget. A legend with the sizes follows the bar.
+    static void DrawMemoryBudgetBar(std::span<const MemoryBarSegment> segments, VkDeviceSize budgetBytes)
+    {
+        const ImGuiStyle& style = ImGui::GetStyle();
+
+        const float width = glm::max(ImGui::GetContentRegionAvail().x, 1.f);
+        const float height = ImGui::GetFontSize() * 0.9f;
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const float rightX = pos.x + width;
+
+        ImGui::InvisibleButton("##MemoryBudget", ImVec2(width, height));
+        const bool isHovered = ImGui::IsItemHovered();
+
+        ImDrawList* pDrawList = ImGui::GetWindowDrawList();
+        pDrawList->AddRectFilled(pos, ImVec2(rightX, pos.y + height), ImGui::GetColorU32(ImGuiCol_FrameBg));
+
+        const float mouseX = ImGui::GetIO().MousePos.x;
+
+        VkDeviceSize usedBytes = 0;
+        float x = pos.x;
+
+        for (const MemoryBarSegment& segment : segments) {
+            usedBytes += segment.bytes;
+
+            const float segmentWidth = width * GetRatio(segment.bytes, budgetBytes);
+
+            if (segmentWidth <= 0.f || x >= rightX) {
+                continue;
+            }
+
+            const float segmentEndX = glm::min(x + segmentWidth, rightX);
+            // A 1 pixel gap keeps neighbouring segments apart
+            const float fillEndX = segmentEndX - x > 3.f ? segmentEndX - 1.f : segmentEndX;
+
+            const ImVec2 segmentMin(x, pos.y);
+            const ImVec2 segmentMax(fillEndX, pos.y + height);
+
+            pDrawList->AddRectFilled(segmentMin, segmentMax, ImGui::ColorConvertFloat4ToU32(segment.color));
+
+            if (isHovered && mouseX >= x && mouseX < segmentEndX) {
+                pDrawList->AddRect(segmentMin, segmentMax, ImGui::GetColorU32(ImGuiCol_Text));
+
+                ImGui::SetTooltip("%s\n%s | %.1f%% of budget", segment.pName, FormatBytes(segment.bytes).data(),
+                    GetRatio(segment.bytes, budgetBytes) * 100.f);
+            }
+
+            x = segmentEndX;
+        }
+
+        const VkDeviceSize freeBytes = GetPositiveDiff(budgetBytes, usedBytes);
+
+        if (isHovered && mouseX >= x) {
+            ImGui::SetTooltip("Free budget\n%s", FormatBytes(freeBytes).data());
+        }
+
+        // Legend items wrap to the next line if they don't fit
+        const float markerWidth = ImGui::GetFontSize() * 0.55f + style.ItemInnerSpacing.x;
+        const float itemSpacing = style.ItemSpacing.x * 2.f;
+
+        const auto DrawLegendItem = [&](const char* pName, VkDeviceSize bytes, const ImVec4& color, bool isFirst) {
+            const std::array<char, 16> bytesText = FormatBytes(bytes);
+            const float itemWidth = markerWidth + ImGui::CalcTextSize(pName).x + style.ItemInnerSpacing.x + ImGui::CalcTextSize(bytesText.data()).x;
+
+            if (!isFirst && ImGui::GetItemRectMax().x + itemSpacing + itemWidth <= rightX) {
+                ImGui::SameLine(0.f, itemSpacing);
+            }
+
+            DrawMarkedText(pName, ImGui::ColorConvertFloat4ToU32(color), true);
+            ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+            ImGui::TextDisabled("%s", bytesText.data());
+        };
+
+        for (size_t i = 0; i < segments.size(); ++i) {
+            DrawLegendItem(segments[i].pName, segments[i].bytes, segments[i].color, i == 0);
+        }
+
+        DrawLegendItem("Free budget", freeBytes, style.Colors[ImGuiCol_FrameBg], segments.empty());
+    }
+
+
+    static void DrawMemoryHeapsTable(const VkPhysicalDeviceMemoryProperties& memProps, std::span<const VmaBudget> budgets)
+    {
+        static constexpr ImGuiTableFlags TABLE_FLAGS = ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable | ImGuiTableFlags_RowBg |
+            ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH;
+
+        if (!ImGui::BeginTable("##MemoryHeaps", MEMORY_HEAP_COLUMN_COUNT, TABLE_FLAGS)) {
+            return;
+        }
+
+        SetupStatsTableColumns(MEMORY_HEAP_COLUMNS);
+
+        bool isDescending = false; // the heaps aren't sorted
+        DrawStatsHeaderRow(MEMORY_HEAP_COLUMNS, -1, isDescending);
+
+        for (uint32_t heapIdx = 0; heapIdx < memProps.memoryHeapCount; ++heapIdx) {
+            const VkMemoryHeap& heap = memProps.memoryHeaps[heapIdx];
+            const VmaBudget& budget = budgets[heapIdx];
+            const VmaStatistics& stats = budget.statistics;
+
+            const float usage = GetRatio(budget.usage, budget.budget);
+
+            ImGui::TableNextRow();
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("Heap %u: %s", heapIdx, GetMemoryHeapName(heap.flags));
+                ImGui::SetItemTooltip("Size: %s", FormatBytes(heap.size).data());
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawShareBar(usage, GetBudgetUsageColor(usage));
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawBytesText(budget.usage);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawBytesText(budget.budget);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("%.1f%%", usage * 100.f);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("%u", stats.blockCount);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("%u", stats.allocationCount);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawBytesText(stats.allocationBytes);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawBytesText(GetPositiveDiff(stats.blockBytes, stats.allocationBytes));
+            }
+
+            if (ImGui::TableNextColumn()) {
+                DrawBytesText(GetPositiveDiff(budget.usage, stats.blockBytes));
+            }
+        }
+
+        ImGui::EndTable();
+    }
+
+
+    static void DrawGpuResourceRow(const GpuResourceRow& row, GpuResourceKind kind, ImU32 color, VkDeviceSize totalBytes,
+        const VkPhysicalDeviceMemoryProperties& memProps)
+    {
+        static constexpr ImGuiTreeNodeFlags ROW_FLAGS = ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAllColumns;
+
+        const float share = GetRatio(row.size, totalBytes);
+
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(GPU_RESOURCE_COLUMN_NAME);
+
+        // The label is drawn after the node to put the marker before it
+        ImGui::TreeNodeEx("##Resource", ROW_FLAGS, "%s", "");
+        ImGui::SameLine(0.f, 0.f);
+        DrawMarkedText(row.name.c_str(), color, false);
+
+        if (ImGui::TableNextColumn()) {
+            DrawShareBar(share, color);
+        }
+
+        if (ImGui::TableNextColumn()) {
+            ImGui::TextUnformatted(FormatBytes(row.size).data());
+        }
+
+        if (ImGui::TableNextColumn()) {
+            ImGui::Text("%.1f%%", share * 100.f);
+        }
+
+        if (ImGui::TableNextColumn()) {
+            ImGui::TextUnformatted(GetMemoryTypeName(memProps.memoryTypes[row.memoryTypeIndex].propertyFlags));
+        }
+
+        if (ImGui::TableNextColumn()) {
+            std::array<char, 128> details = {};
+            FormatGpuResourceDetails(row, kind, details);
+
+            ImGui::TextUnformatted(details.data());
+        }
+    }
+
+
+    static void DrawGpuResourcesTable(MemoryTabState& state, const VkPhysicalDeviceMemoryProperties& memProps)
+    {
+        static constexpr float TABLE_ROW_COUNT = 18.f;
+        // No horizontal scrolling: columns shrink to stay visible when the window is narrow
+        static constexpr ImGuiTableFlags TABLE_FLAGS = ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable | ImGuiTableFlags_RowBg |
+            ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_ScrollY;
+        static constexpr ImGuiTreeNodeFlags GROUP_FLAGS = ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_OpenOnArrow |
+            ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_DefaultOpen;
+
+        const ImVec2 tableSize(0.f, ImGui::GetTextLineHeightWithSpacing() * TABLE_ROW_COUNT);
+
+        if (!ImGui::BeginTable("##GpuResources", GPU_RESOURCE_COLUMN_COUNT, TABLE_FLAGS, tableSize)) {
+            return;
+        }
+
+        SetupStatsTableColumns(GPU_RESOURCE_COLUMNS);
+        ImGui::TableSetupScrollFreeze(0, 1);
+
+        DrawStatsHeaderRow(GPU_RESOURCE_COLUMNS, GetGpuResourceSortColumn(state.sortSpec.key), state.sortSpec.isDescending);
+
+        VkDeviceSize totalBytes = 0;
+
+        for (VkDeviceSize bytes : state.resourceBytes) {
+            totalBytes += bytes;
+        }
+
+        const bool isFilterActive = state.filter.IsActive();
+
+        for (uint32_t kind = 0; kind < GPU_RESOURCE_KIND_COUNT; ++kind) {
+            const std::vector<GpuResourceRow>& rows = state.resources[kind];
+            const std::vector<uint32_t>& visibleIndices = state.visibleResourceIndices[kind];
+
+            if (isFilterActive && visibleIndices.empty()) {
+                continue;
+            }
+
+            const ImU32 color = ImGui::ColorConvertFloat4ToU32(GPU_RESOURCE_KIND_COLORS[kind]);
+            const VkDeviceSize kindBytes = state.resourceBytes[kind];
+            const float share = GetRatio(kindBytes, totalBytes);
+
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(GPU_RESOURCE_COLUMN_NAME);
+
+            if (isFilterActive) {
+                ImGui::SetNextItemOpen(true);
+            }
+
+            const bool isOpen = ImGui::TreeNodeEx(GPU_RESOURCE_KIND_NAMES[kind], GROUP_FLAGS, "%s", "");
+
+            ImGui::SameLine(0.f, 0.f);
+            DrawMarkedText(GPU_RESOURCE_KIND_NAMES[kind], color, true);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu", rows.size());
+
+            if (ImGui::TableNextColumn()) {
+                DrawShareBar(share, color);
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::TextUnformatted(FormatBytes(kindBytes).data());
+            }
+
+            if (ImGui::TableNextColumn()) {
+                ImGui::Text("%.1f%%", share * 100.f);
+            }
+
+            if (!isOpen) {
+                continue;
+            }
+
+            // All the rows have the same height: only the visible ones are drawn
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(visibleIndices.size()));
+
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const uint32_t rowIdx = visibleIndices[static_cast<size_t>(i)];
+
+                    ImGui::PushID(static_cast<int>(rowIdx));
+                    DrawGpuResourceRow(rows[rowIdx], static_cast<GpuResourceKind>(kind), color, totalBytes, memProps);
+                    ImGui::PopID();
+                }
+            }
+
+            ImGui::TreePop();
+        }
+
+        ImGui::EndTable();
+    }
+
+
+    static void DrawMemoryStats(MemoryTabState& state)
+    {
+        static constexpr float PLOT_LINE_COUNT = 7.f;
+
+        const VkPhysicalDeviceMemoryProperties& memProps = s_vkPhysDevice.GetMemoryProperties();
+        const uint32_t vramHeapIdx = GetVramHeapIndex(memProps);
+
+        std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets = {};
+        vmaGetHeapBudgets(vkn::Allocator::Inst().Get(), budgets.data());
+
+        const VmaBudget& vramBudget = budgets[vramHeapIdx];
+
+        CollectGpuResources(state);
+
+        const PlotSeries series = { "VRAM usage", &s_memoryHistory.vramUsageMb, MEMORY_VRAM_USAGE_COLOR };
+
+        if (ImGui::BeginTable("##MemorySummary", 2, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("##Numbers", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 10.f);
+            ImGui::TableSetupColumn("##Plot", ImGuiTableColumnFlags_WidthStretch);
+
+            ImGui::TableNextRow();
+
+            ImGui::TableNextColumn();
+            DrawMemorySummary(vramBudget);
+
+            ImGui::TableNextColumn();
+            DrawHistoryPlot(series, MEMORY_HISTORY_PLOT_DESC, state.plotFit, ImGui::GetTextLineHeightWithSpacing() * PLOT_LINE_COUNT);
+
+            ImGui::EndTable();
+        }
+
+        // What the VRAM budget is taken by
+        std::array<VkDeviceSize, GPU_RESOURCE_KIND_COUNT> vramResourceBytes = {};
+
+        for (uint32_t kind = 0; kind < GPU_RESOURCE_KIND_COUNT; ++kind) {
+            for (const GpuResourceRow& row : state.resources[kind]) {
+                if (memProps.memoryTypes[row.memoryTypeIndex].heapIndex == vramHeapIdx) {
+                    vramResourceBytes[kind] += row.size;
+                }
+            }
+        }
+
+        const VmaStatistics& vramStats = vramBudget.statistics;
+        const VkDeviceSize vramTrackedBytes = vramResourceBytes[GPU_RESOURCE_KIND_TEXTURE] + vramResourceBytes[GPU_RESOURCE_KIND_BUFFER];
+        const VkDeviceSize vramOtherAllocationBytes = GetPositiveDiff(vramStats.allocationBytes, vramTrackedBytes);
+
+        std::array<MemoryBarSegment, 5> vramSegments = {};
+        size_t vramSegmentCount = 0;
+
+        vramSegments[vramSegmentCount++] = { "Textures", vramResourceBytes[GPU_RESOURCE_KIND_TEXTURE], MEMORY_TEXTURES_COLOR };
+        vramSegments[vramSegmentCount++] = { "Buffers",  vramResourceBytes[GPU_RESOURCE_KIND_BUFFER],  MEMORY_BUFFERS_COLOR };
+
+        // Allocator memory not owned by a vkn::Buffer or vkn::Texture
+        if (vramOtherAllocationBytes > 0) {
+            vramSegments[vramSegmentCount++] = { "Other allocations", vramOtherAllocationBytes, MEMORY_OTHER_ALLOCATIONS_COLOR };
+        }
+
+        vramSegments[vramSegmentCount++] = { "Free in blocks",    GetPositiveDiff(vramStats.blockBytes, vramStats.allocationBytes), MEMORY_FREE_IN_BLOCKS_COLOR };
+        vramSegments[vramSegmentCount++] = { "Outside allocator", GetPositiveDiff(vramBudget.usage, vramStats.blockBytes),          MEMORY_OUTSIDE_ALLOCATOR_COLOR };
+
+        DrawMemoryBudgetBar(std::span<const MemoryBarSegment>(vramSegments.data(), vramSegmentCount), vramBudget.budget);
+
+        ImGui::Spacing();
+
+        ImGui::TextDisabled("HEAPS");
+        DrawMemoryHeapsTable(memProps, std::span<const VmaBudget>(budgets.data(), memProps.memoryHeapCount));
+
+        ImGui::Spacing();
+
+        DrawListControls("RESOURCES", GPU_RESOURCE_SORT_KEYS, state.sortSpec, state.filter, "Filter resources...",
+            "Comma separated names, '-' excludes: \"rt,-staging\"");
+
+        UpdateVisibleGpuResources(state);
+        DrawGpuResourcesTable(state, memProps);
     }
 
 
@@ -9010,10 +10565,9 @@ namespace DbgUI
     {
         static PassStatsTabState s_cpuTabState;
         static PassStatsTabState s_gpuTabState;
+        static MemoryTabState s_memoryTabState;
 
         const eng::PassStats& stats = TM_PROFILER.GetPassStats();
-
-        DrawFrameStats();
 
         if (stats.GetDroppedScopeCount() > 0) {
             ImGui::TextColored(ImVec4(1.f, 0.f, 0.f, 1.f), "%u scopes are not profiled: the limit is %u per frame",
@@ -9039,6 +10593,11 @@ namespace DbgUI
             ImGui::EndTabItem();
         }
 
+        if (ImGui::BeginTabItem("MEMORY")) {
+            DrawMemoryStats(s_memoryTabState);
+            ImGui::EndTabItem();
+        }
+
         ImGui::EndTabBar();
     }
 #endif
@@ -9048,6 +10607,11 @@ namespace DbgUI
     {
         static constexpr ImVec4 IMGUI_RED_COLOR(1.f, 0.f, 0.f, 1.f);
         static constexpr ImVec4 IMGUI_GREEN_COLOR(0.f, 1.f, 0.f, 1.f);
+
+    #ifdef ENG_PROFILING_ENABLED
+        // Sampled while the memory tab is closed too, so it has a history when opened
+        UpdateMemoryHistory();
+    #endif
 
         if (ImGui::Begin("Debug")) {
             if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -9089,61 +10653,6 @@ namespace DbgUI
             }
         #endif
 
-            if (ImGui::CollapsingHeader("Memory")) {
-                VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
-                vmaGetHeapBudgets(vkn::Allocator::Inst().Get(), budgets);
-
-                for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) {
-                    const VmaBudget& budget = budgets[i];
-                    
-                    if (budget.usage > 0) {
-                        const float usageMB = budget.usage / 1024.f / 1024.f;
-                        const float budgetMB = budget.budget / 1024.f / 1024.f;
-                        ImGui::Text("Heap %u: Usage: %.2f / %.2f MB (%.2f%%)", i, usageMB, budgetMB, usageMB / budgetMB * 100.f);
-                    }
-                }
-
-                ImGui::NewLine();
-                for (size_t i = 0; i < COMMON_GEOM_STREAM_COUNT; ++i) {
-                    const float kb = s_geomStreamBuffers[i].GetMemorySize() / 1024.f;
-                    ImGui::BulletText("Geom Stream %s Size: %.3f %s", COMMON_GEOM_STREAM_DBG_NAMES[i], kb > 1024.f ? kb / 1024.f : kb, kb > 1024.f ? "MB": "KB");
-                }
-                {
-                    const float kb = s_geomIndexBuffer.GetMemorySize() / 1024.f;
-                    ImGui::BulletText("Geom Stream Index Size: %.3f %s", kb > 1024.f ? kb / 1024.f : kb, kb > 1024.f ? "MB": "KB");
-                }
-                
-                ImGui::NewLine();
-
-                {
-                    const float kb = s_commonMeshLODBuffer.GetMemorySize() / 1024.f;
-                    ImGui::BulletText("Geom Mesh LOD Data Size: %.3f %s", kb > 1024.f ? kb / 1024.f : kb, kb > 1024.f ? "MB": "KB");
-                }
-                {
-                    const float kb = s_commonMeshBuffer.GetMemorySize() / 1024.f;
-                    ImGui::BulletText("Geom Mesh Data Size: %.3f %s", kb > 1024.f ? kb / 1024.f : kb, kb > 1024.f ? "MB": "KB");
-                }
-                
-                ImGui::NewLine();
-
-                {
-                    const float kb = s_commonMaterialBuffer.GetMemorySize() / 1024.f;
-                    ImGui::BulletText("Material Data Size: %.3f %s", kb > 1024.f ? kb / 1024.f : kb, kb > 1024.f ? "MB": "KB");
-                }
-                
-                ImGui::NewLine();
-
-                {
-                    const float kb = s_commonInstBuffer.GetMemorySize() / 1024.f;
-                    ImGui::BulletText("Inst Data Size: %.3f %s", kb > 1024.f ? kb / 1024.f : kb, kb > 1024.f ? "MB": "KB");
-                }
-                
-                ImGui::NewLine();
-
-                ImGui::BulletText("Debug Lines Data Size: %.3f KB", (s_dbgLineDataGPU.GetMemorySize() + s_dbgLineVertexDataGPU.GetMemorySize()) / 1024.f);
-                ImGui::BulletText("Debug Triangles Data Size: %.3f KB", (s_dbgTriangleDataGPU.GetMemorySize() + s_dbgTriangleVertexDataGPU.GetMemorySize()) / 1024.f);
-            }
-            
         #ifdef ENG_BUILD_DEBUG            
             if (ImGui::CollapsingHeader("Geometry")) {
                 ImGui::Checkbox("Wireframe mode", &s_geomWireframeMode);
@@ -9950,7 +11459,7 @@ int main(int argc, char* argv[])
     CreateVkPhysAndLogicalDevices();
 
 #ifdef ENG_PROFILING_ENABLED
-    TM_PROFILER.Create(&s_vkDevice);
+    TM_PROFILER.Create(&s_vkDevice, s_vkPhysDevice.GetFeatures2().features.pipelineStatisticsQuery == VK_TRUE);
     CORE_ASSERT(TM_PROFILER.IsCreated());
 #endif
 

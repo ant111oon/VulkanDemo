@@ -101,6 +101,12 @@ namespace vkn
 
         VK_ASSERT(isPicked);
 
+        uint32_t extensionCount = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(Get(), nullptr, &extensionCount, nullptr));
+
+        m_extensionProps.resize(extensionCount);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(Get(), nullptr, &extensionCount, m_extensionProps.data()));
+
         return *this;
     }
 
@@ -121,6 +127,8 @@ namespace vkn
         m_features12 = {};
         m_features11 = {};
         m_features2 = {};
+
+        m_extensionProps.clear();
 
         Base::Destroy([](VkPhysicalDevice& device) {
             device = VK_NULL_HANDLE;
@@ -176,6 +184,16 @@ namespace vkn
     {
         VK_ASSERT(IsCreated());
         return m_features2;
+    }
+
+
+    bool PhysicalDevice::IsExtensionSupported(std::string_view extensionName) const
+    {
+        VK_ASSERT(IsCreated());
+
+        return std::any_of(m_extensionProps.cbegin(), m_extensionProps.cend(), [extensionName](const VkExtensionProperties& props) {
+            return extensionName == props.extensionName;
+        });
     }
 
 

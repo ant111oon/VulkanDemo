@@ -31,6 +31,8 @@ namespace vkn
             return *this;
         }
 
+        Destroy();
+
         std::swap(m_stage, shader.m_stage);
         std::swap(m_entryName, shader.m_entryName);
 
@@ -160,6 +162,8 @@ namespace vkn
             return *this;
         }
 
+        Destroy();
+
         Base::operator=(std::move(layout));
 
         return *this;
@@ -275,6 +279,8 @@ namespace vkn
         if (this == &pso) {
             return *this;
         }
+
+        Destroy();
 
         std::swap(m_pLayout, pso.m_pLayout);
         std::swap(m_state, pso.m_state);
