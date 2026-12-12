@@ -49,19 +49,22 @@ struct GPU_GeomCullPushConst
 #define GEOM_CULL_IS_HZB_CULLING_ENABLED      GEOM_CULL_CONST.isHZBCullingEnabled
 #define GEOM_CULL_IS_COVERAGE_CULLING_ENABLED GEOM_CULL_CONST.isCoverageCullingEnabled
 
-#define GEOM_CULL_FRUSTUM             GEOM_CULL_CAM_DATA_CB.frustum
-#define GEOM_CULL_VIEW_MATR           GEOM_CULL_CAM_DATA_CB.viewMatr
-#define GEOM_CULL_VIEW_PROJ_MATR_PREV GEOM_CULL_CAM_DATA_CB.viewProjMatrPrev
+static uint GEOM_CULL_VIEW_IDX = 0;
+
+#define GEOM_CULL_CAM_DATA            GEOM_CULL_CAM_DATA_CB[GEOM_CULL_VIEW_IDX]
+#define GEOM_CULL_FRUSTUM             GEOM_CULL_CAM_DATA.frustum
+#define GEOM_CULL_VIEW_MATR           GEOM_CULL_CAM_DATA.viewMatr
+#define GEOM_CULL_VIEW_PROJ_MATR_PREV GEOM_CULL_CAM_DATA.viewProjMatrPrev
 
 
-[vk::binding(0, DESC_SET_PER_DRAW)] ConstantBuffer<GPU_CommonCameraData> GEOM_CULL_CAM_DATA_CB;
+[vk::binding(0, DESC_SET_PER_DRAW)] ConstantBuffer<GPU_CommonCameraData> GEOM_CULL_CAM_DATA_CB[];
 
-[vk::binding(1, DESC_SET_PER_DRAW)] Texture2D GEOM_CULL_HZB;
+[vk::binding(1, DESC_SET_PER_DRAW)] Texture2D GEOM_CULL_HZB[];
 
-[vk::binding(2, DESC_SET_PER_DRAW)] RWStructuredBuffer<GPU_GeomSortKey> GEOM_CULL_VIS_INST_SORT_KEYS;
-[vk::binding(3, DESC_SET_PER_DRAW)] RWStructuredBuffer<uint>            GEOM_CULL_VIS_INST_IDS;
-[vk::binding(4, DESC_SET_PER_DRAW)] RWStructuredBuffer<uint>            GEOM_CULL_VIS_INST_COUNTER;
+[vk::binding(2, DESC_SET_PER_DRAW)] RWStructuredBuffer<GPU_GeomSortKey> GEOM_CULL_VIS_INST_SORT_KEYS[];
+[vk::binding(3, DESC_SET_PER_DRAW)] RWStructuredBuffer<uint>            GEOM_CULL_VIS_INST_IDS[];
+[vk::binding(4, DESC_SET_PER_DRAW)] RWStructuredBuffer<uint>            GEOM_CULL_VIS_INST_COUNTER[];
 
-[vk::binding(5, DESC_SET_PER_DRAW)] RWStructuredBuffer<GPU_DbgCullInstData> GEOM_CULL_DBG_CULL_INST_DATA;
+[vk::binding(5, DESC_SET_PER_DRAW)] RWStructuredBuffer<GPU_DbgCullInstData> GEOM_CULL_DBG_CULL_INST_DATA[];
 
 #endif

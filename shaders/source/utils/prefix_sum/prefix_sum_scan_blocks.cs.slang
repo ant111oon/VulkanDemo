@@ -11,14 +11,15 @@ groupshared uint GROUP_SHARED[PREFIX_SUM_BLOCK_SIZE];
 void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID))
 {
     const uint localID = groupThreadID;
+    const uint arrayIdx = groupID.y;
 
     const uint blockBase = groupID.x * PREFIX_SUM_BLOCK_SIZE;
 
     const uint index0 = blockBase + localID;
     const uint index1 = blockBase + localID + PREFIX_SUM_GROUP_SIZE;
 
-    GROUP_SHARED[localID]                         = index0 < PREFIX_SUM_MAX_ELEMENT_COUNT ? PREFIX_SUM_INPUT[index0] : 0;
-    GROUP_SHARED[localID + PREFIX_SUM_GROUP_SIZE] = index1 < PREFIX_SUM_MAX_ELEMENT_COUNT ? PREFIX_SUM_INPUT[index1] : 0;
+    GROUP_SHARED[localID]                         = index0 < PREFIX_SUM_MAX_ELEMENT_COUNT ? PREFIX_SUM_INPUT[arrayIdx][index0] : 0;
+    GROUP_SHARED[localID + PREFIX_SUM_GROUP_SIZE] = index1 < PREFIX_SUM_MAX_ELEMENT_COUNT ? PREFIX_SUM_INPUT[arrayIdx][index1] : 0;
 
     GroupMemoryBarrierWithGroupSync();
 
@@ -38,7 +39,7 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID))
     }
 
     if (localID == 0) {
-        PREFIX_SUM_BLOCK_SUMS[groupID.x] = GROUP_SHARED[PREFIX_SUM_BLOCK_SIZE - 1];
+        PREFIX_SUM_BLOCK_SUMS[arrayIdx][groupID.x] = GROUP_SHARED[PREFIX_SUM_BLOCK_SIZE - 1];
 
         GROUP_SHARED[PREFIX_SUM_BLOCK_SIZE - 1] = 0;
     }
@@ -62,10 +63,10 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID))
     }
 
     if (index0 < PREFIX_SUM_MAX_ELEMENT_COUNT) {
-        PREFIX_SUM_OUTPUT[index0] = GROUP_SHARED[localID];
+        PREFIX_SUM_OUTPUT[arrayIdx][index0] = GROUP_SHARED[localID];
     }
 
     if (index1 < PREFIX_SUM_MAX_ELEMENT_COUNT) {
-        PREFIX_SUM_OUTPUT[index1] = GROUP_SHARED[localID + PREFIX_SUM_GROUP_SIZE];
+        PREFIX_SUM_OUTPUT[arrayIdx][index1] = GROUP_SHARED[localID + PREFIX_SUM_GROUP_SIZE];
     }
 }

@@ -1266,9 +1266,20 @@ static constexpr uint32_t GEOM_SORT_RADIX_BITS = 8u;
 static constexpr uint32_t GEOM_SORT_RADIX_BUCKET_COUNT = 1u << GEOM_SORT_RADIX_BITS;
 static constexpr uint32_t GEOM_SORT_PASS_COUNT = GPU_GeomSortKey::GEOM_SORT_KEY_TOTAL_BITS / GEOM_SORT_RADIX_BITS;
 
+// The depth fills the low 32 bits of the sort key (key.x). Batches depend only on the high ones, so views that don't need
+// front-to-back order inside a batch (CSM splits) skip the depth passes.
+static constexpr uint32_t GEOM_SORT_DEPTH_PASS_COUNT = 32u / GEOM_SORT_RADIX_BITS;
+static_assert(32u % GEOM_SORT_RADIX_BITS == 0, "A radix digit mustn't span both the depth and the batch bits of the sort key");
+
 static constexpr uint32_t GEOM_CULL_CS_GROUP_SIZE = 1024;
 static constexpr uint32_t GEOM_SORT_CS_GROUP_SIZE = 256;
 static constexpr uint32_t GEOM_BATCH_CS_GROUP_SIZE = 512;
+
+static constexpr uint32_t GEOM_MAX_VIEW_COUNT = 3;
+static_assert(GEOM_MAX_VIEW_COUNT >= CSM_SPLIT_COUNT, "All the CSM splits are culled, sorted and batched together");
+
+// Vulkan's required minimum of maxPushDescriptors: the descriptor count of a push descriptor set layout must stay within it
+static constexpr uint32_t PUSH_DESCRIPTORS_GUARANTEED_MAX_COUNT = 32;
 
 static constexpr uint32_t HZB_BUILD_CS_GROUP_SIZE = 16;
 
@@ -1281,6 +1292,8 @@ static constexpr uint32_t SDSM_FILL_SPLIT_BOUNDS_CS_GROUP_SIZE_X = 32;
 
 static constexpr uint32_t PREFIX_SUM_GROUP_SIZE = 256;
 static constexpr uint32_t PREFIX_SUM_BLOCK_SIZE = PREFIX_SUM_GROUP_SIZE * 2;
+
+static constexpr uint32_t PREFIX_SUM_MAX_ARRAY_COUNT = GEOM_MAX_VIEW_COUNT;
 
 static constexpr uint32_t DESC_SET_PER_FRAME = 0;
 static constexpr uint32_t DESC_SET_PER_DRAW = 1;
@@ -2635,6 +2648,9 @@ static void CreateVkPhysAndLogicalDevices()
     features2.features.fillModeNonSolid = VK_TRUE;
     features2.features.shaderInt64 = VK_TRUE;
     features2.features.depthBounds = VK_TRUE;
+    features2.features.shaderUniformBufferArrayDynamicIndexing = VK_TRUE;
+    features2.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+    features2.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
 #ifdef ENG_PROFILING_ENABLED
     features2.features.pipelineStatisticsQuery = s_vkPhysDevice.GetFeatures2().features.pipelineStatisticsQuery;
 #endif
@@ -3496,13 +3512,13 @@ static void CreateGeomCullingDescriptorSetLayout()
     createInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT | VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
 
     std::array descriptors = {
-        vkn::DescriptorInfo::Create(GEOM_CULL_CAM_DATA_CB_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_CULL_HZB_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_CULL_VIS_INST_SORT_KEYS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_CULL_VIS_INST_IDS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_CULL_VIS_INST_COUNTER_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
+        vkn::DescriptorInfo::Create(GEOM_CULL_CAM_DATA_CB_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_CULL_HZB_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_CULL_VIS_INST_SORT_KEYS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_CULL_VIS_INST_IDS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_CULL_VIS_INST_COUNTER_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
     #ifdef ENG_BUILD_DEBUG
-        vkn::DescriptorInfo::Create(GEOM_CULL_DBG_CULL_INST_DATA_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
+        vkn::DescriptorInfo::Create(GEOM_CULL_DBG_CULL_INST_DATA_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
     #endif
     };
 
@@ -3522,13 +3538,13 @@ static void CreateGeomSortingDescriptorSetLayout()
     createInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT | VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
 
     std::array descriptors = {
-        vkn::DescriptorInfo::Create(GEOM_SORT_KEY_BUFFER_SRC_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_SORT_KEY_BUFFER_DST_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_SORT_INST_ID_BUFFER_SRC_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_SORT_INST_ID_BUFFER_DST_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_SORT_VIS_INST_COUNT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_SORT_BUCKET_BASES_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_KEY_BUFFER_SRC_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_KEY_BUFFER_DST_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_INST_ID_BUFFER_SRC_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_INST_ID_BUFFER_DST_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_VIS_INST_COUNT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_SORT_BUCKET_BASES_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
     };
 
     createInfo.descriptorInfos = descriptors;
@@ -3547,15 +3563,15 @@ static void CreateGeomBatchingDescriptorSetLayout()
     createInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT | VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
 
     std::array descriptors = {
-        vkn::DescriptorInfo::Create(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_START_FLAGS_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_PREFIX_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_FIRST_INST_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_MAT_TYPE_FIRST_BATCH_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_COUNT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_DRAW_CMDS_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(GEOM_BATCH_DRAW_CMD_COUNTS_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_START_FLAGS_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_PREFIX_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_FIRST_INST_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_MAT_TYPE_FIRST_BATCH_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_COUNT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_DRAW_CMDS_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(GEOM_BATCH_DRAW_CMD_COUNTS_UAV_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GEOM_MAX_VIEW_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
     };
 
     createInfo.descriptorInfos = descriptors;
@@ -3723,10 +3739,10 @@ static void CreatePrefixSumDescriptorSetLayout()
     createInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT | VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
 
     std::array descriptors = {
-        vkn::DescriptorInfo::Create(PREFIX_SUM_INPUT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(PREFIX_SUM_OUTPUT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(PREFIX_SUM_BLOCK_SUMS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
-        vkn::DescriptorInfo::Create(PREFIX_SUM_BLOCK_OFFSETS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT),
+        vkn::DescriptorInfo::Create(PREFIX_SUM_INPUT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, PREFIX_SUM_MAX_ARRAY_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(PREFIX_SUM_OUTPUT_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, PREFIX_SUM_MAX_ARRAY_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(PREFIX_SUM_BLOCK_SUMS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, PREFIX_SUM_MAX_ARRAY_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
+        vkn::DescriptorInfo::Create(PREFIX_SUM_BLOCK_OFFSETS_DESCRIPTOR_SLOT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, PREFIX_SUM_MAX_ARRAY_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT),
     };
 
     createInfo.descriptorInfos = descriptors;
@@ -6838,7 +6854,59 @@ static void PrevFrameHzbPass(vkn::CmdBuffer& cmdBuffer)
 }
 
 
-static void GeomCullingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources, vkn::Buffer& camDataBuffer, uint32_t camDataOffset, bool coverageCulling, bool frustumCulling, bool hzbCulling)
+struct GeomView
+{
+    CameraGeomCullResources* pCullResources;
+
+    vkn::Buffer* pCamDataBuffer;
+    uint32_t camDataOffset; // Of the view's GPU_CommonCameraData in pCamDataBuffer
+};
+
+
+static uint32_t GetGeomViewCount(std::span<const GeomView> views)
+{
+    CORE_ASSERT(!views.empty() && views.size() <= GEOM_MAX_VIEW_COUNT);
+    return static_cast<uint32_t>(views.size());
+}
+
+
+static void GeomResetCountersPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views)
+{
+    static constexpr const char* passName = "ResetCounters";
+    static constexpr uint32_t passColor = 0x84B7E1;
+
+    TM_MARKER_C(passColor, passName);
+    TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
+
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    constexpr VkAccessFlags2 access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, access)
+            .AddBufferBarrier(res.batchCountBuffer, stage, access)
+            .AddBufferBarrier(res.drawCmdCountsBuffer, stage, access)
+            .AddBufferBarrier(res.matTypeFirstBatchBuffer, stage, access);
+    }
+
+    barriers.Push();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        cmdBuffer.CmdFillBuffer(res.cullVisInstCountBuffer, 0);
+        cmdBuffer.CmdFillBuffer(res.batchCountBuffer, 0);
+        cmdBuffer.CmdFillBuffer(res.drawCmdCountsBuffer, 0);
+        cmdBuffer.CmdFillBuffer(res.matTypeFirstBatchBuffer, 0);
+    }
+}
+
+
+static void GeomCullingPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, bool coverageCulling, bool frustumCulling, bool hzbCulling)
 {
     static constexpr const char* passName = "Culling";
     static constexpr uint32_t passColor = 0x84B7E1;
@@ -6846,21 +6914,23 @@ static void GeomCullingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& 
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
     vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
 
-    barriers.AddBufferBarrier(resources.GetCullVisInstSortKeysBuffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
-    barriers.AddBufferBarrier(resources.GetCullVisInstIDsBuffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
-    barriers.AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-#ifdef ENG_BUILD_DEBUG
-    barriers.AddBufferBarrier(resources.dbgCullInstDataBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
-#endif
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
 
-    barriers.AddTextureBarrier(
-        resources.hzb,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 
-        VK_IMAGE_ASPECT_COLOR_BIT);
+        barriers
+            .AddBufferBarrier(res.GetCullVisInstSortKeysBuffer(), stage, VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(res.GetCullVisInstIDsBuffer(), stage, VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddTextureBarrier(res.hzb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+
+    #ifdef ENG_BUILD_DEBUG
+        barriers.AddBufferBarrier(res.dbgCullInstDataBuffer, stage, VK_ACCESS_2_SHADER_WRITE_BIT);
+    #endif
+    }
 
     barriers.Push();
 
@@ -6873,52 +6943,69 @@ static void GeomCullingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& 
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::ConstantBuffer(GEOM_CULL_CAM_DATA_CB_DESCRIPTOR_SLOT, 0, camDataBuffer, camDataOffset, sizeof(GPU_CommonCameraData)),
-        vkn::PushDescriptor::SampledTexture(GEOM_CULL_HZB_DESCRIPTOR_SLOT, 0, resources.hzbView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        vkn::PushDescriptor::StorageBuffer(GEOM_CULL_VIS_INST_SORT_KEYS_DESCRIPTOR_SLOT, 0, resources.GetCullVisInstSortKeysBuffer()),
-        vkn::PushDescriptor::StorageBuffer(GEOM_CULL_VIS_INST_IDS_DESCRIPTOR_SLOT, 0, resources.GetCullVisInstIDsBuffer()),
-        vkn::PushDescriptor::StorageBuffer(GEOM_CULL_VIS_INST_COUNTER_DESCRIPTOR_SLOT, 0, resources.cullVisInstCountBuffer),
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
+
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        const GeomView& view = views[i];
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::ConstantBuffer(GEOM_CULL_CAM_DATA_CB_DESCRIPTOR_SLOT, i, *view.pCamDataBuffer, view.camDataOffset, sizeof(GPU_CommonCameraData)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::SampledTexture(GEOM_CULL_HZB_DESCRIPTOR_SLOT, i, res.hzbView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_CULL_VIS_INST_SORT_KEYS_DESCRIPTOR_SLOT, i, res.GetCullVisInstSortKeysBuffer()));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_CULL_VIS_INST_IDS_DESCRIPTOR_SLOT, i, res.GetCullVisInstIDsBuffer()));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_CULL_VIS_INST_COUNTER_DESCRIPTOR_SLOT, i, res.cullVisInstCountBuffer));
     #ifdef ENG_BUILD_DEBUG
-        vkn::PushDescriptor::StorageBuffer(GEOM_CULL_DBG_CULL_INST_DATA_DESCRIPTOR_SLOT, 0, resources.dbgCullInstDataBuffer),
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_CULL_DBG_CULL_INST_DATA_DESCRIPTOR_SLOT, i, res.dbgCullInstDataBuffer));
     #endif
-    });
-    
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
+
+    // The HZB size is a push constant: it must be the same for all the views
+    vkn::Texture& hzb = views[0].pCullResources->hzb;
+
+    CORE_ASSERT_MSG(std::ranges::all_of(views, [&hzb](const GeomView& view) {
+        vkn::Texture& viewHzb = view.pCullResources->hzb;
+        return viewHzb.GetSizeX() == hzb.GetSizeX() && viewHzb.GetSizeY() == hzb.GetSizeY() && viewHzb.GetMipCount() == hzb.GetMipCount();
+    }), "Geometry views culled together must have HZBs of the same size");
+
     GPU_GeomCullPushConst pushConst = {};
 
     pushConst.coverageThreshold = s_geomCoverageCullingThresholdPercentage / 100.f;
 
-    pushConst.hzbSizeXMip0 = resources.hzb.GetSizeX();
+    pushConst.hzbSizeXMip0 = hzb.GetSizeX();
     CORE_ASSERT(pushConst.hzbSizeXMip0 < (1u << GPU_GeomCullPushConst::HZB_SIZE_X_MIP_0_BITS_COUNT));
-    
-    pushConst.hzbSizeYMip0 = resources.hzb.GetSizeY();
+
+    pushConst.hzbSizeYMip0 = hzb.GetSizeY();
     CORE_ASSERT(pushConst.hzbSizeYMip0 < (1u << GPU_GeomCullPushConst::HZB_SIZE_Y_MIP_0_BITS_COUNT));
-    
-    pushConst.hzbMipsCount = resources.hzb.GetMipCount();
+
+    pushConst.hzbMipsCount = hzb.GetMipCount();
     CORE_ASSERT(pushConst.hzbMipsCount < (1u << GPU_GeomCullPushConst::HZB_MIPS_BITS_COUNT));
 
     pushConst.frustumCullingEnabled = frustumCulling;
-    pushConst.hzbCullingEnabled = hzbCulling; 
-    pushConst.coverageCullingEnabled = coverageCulling; 
+    pushConst.hzbCullingEnabled = hzbCulling;
+    pushConst.coverageCullingEnabled = coverageCulling;
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, pushConst);
 
-    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_CULL_CS_GROUP_SIZE), 1, 1);
+    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_CULL_CS_GROUP_SIZE), GetGeomViewCount(views), 1);
 }
 
 
 struct GeomSortPassData
 {
-    vkn::Buffer* pSrcKeyBuffer;
-    vkn::Buffer* pDstKeyBuffer;
-    vkn::Buffer* pSrcIDBuffer;
-    vkn::Buffer* pDstIDBuffer;
+    vkn::Buffer& GetSrcKeyBuffer(CameraGeomCullResources& res) const { return res.cullVisInstSortKeysPingPongBuffers[srcIdx]; }
+    vkn::Buffer& GetDstKeyBuffer(CameraGeomCullResources& res) const { return res.cullVisInstSortKeysPingPongBuffers[1 - srcIdx]; }
+    vkn::Buffer& GetSrcIDBuffer(CameraGeomCullResources& res) const { return res.cullVisInstIDsPingPongBuffers[srcIdx]; }
+    vkn::Buffer& GetDstIDBuffer(CameraGeomCullResources& res) const { return res.cullVisInstIDsPingPongBuffers[1 - srcIdx]; }
 
+    uint32_t srcIdx;
     uint32_t groupCount;
 };
 
 
-static void GeomSortingHistogramPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, CameraGeomCullResources& resources)
+static void GeomSortingHistogramPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "Histogram";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -6926,11 +7013,20 @@ static void GeomSortingHistogramPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer.BeginBarrierList()
-        .AddBufferBarrier(*data.pSrcKeyBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .AddBufferBarrier(resources.sortGroupOffsetsBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT)
-    .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(data.GetSrcKeyBuffer(res), stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(res.sortGroupOffsetsBuffer, stage, VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_GEOM_SORT_HISTOGRAM);
 
@@ -6941,11 +7037,18 @@ static void GeomSortingHistogramPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_KEY_BUFFER_SRC_DESCRIPTOR_SLOT, 0, *data.pSrcKeyBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_VIS_INST_COUNT_DESCRIPTOR_SLOT, 0, resources.cullVisInstCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, 0, resources.sortGroupOffsetsBuffer),
-    });
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
+
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_KEY_BUFFER_SRC_DESCRIPTOR_SLOT, i, data.GetSrcKeyBuffer(res)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_VIS_INST_COUNT_DESCRIPTOR_SLOT, i, res.cullVisInstCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, i, res.sortGroupOffsetsBuffer));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
 
     GPU_GeomSortPushConst pushConst = {};
     pushConst.bitOffset = passNmb * GEOM_SORT_RADIX_BITS;
@@ -6953,11 +7056,11 @@ static void GeomSortingHistogramPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, pushConst);
 
-    cmdBuffer.CmdDispatch(data.groupCount, 1, 1);
+    cmdBuffer.CmdDispatch(data.groupCount, GetGeomViewCount(views), 1);
 }
 
 
-static void GeomSortingPrefixPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, CameraGeomCullResources& resources)
+static void GeomSortingPrefixPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "Prefix";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -6965,10 +7068,19 @@ static void GeomSortingPrefixPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, c
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer.BeginBarrierList()
-        .AddBufferBarrier(resources.sortGroupOffsetsBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT)
-        .AddBufferBarrier(resources.sortBucketBasesBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT)
-    .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(res.sortGroupOffsetsBuffer, stage, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(res.sortBucketBasesBuffer, stage, VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_GEOM_SORT_PREFIX);
 
@@ -6979,10 +7091,17 @@ static void GeomSortingPrefixPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, c
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, 0, resources.sortGroupOffsetsBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_BASES_DESCRIPTOR_SLOT, 0, resources.sortBucketBasesBuffer),
-    });
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
+
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, i, res.sortGroupOffsetsBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_BASES_DESCRIPTOR_SLOT, i, res.sortBucketBasesBuffer));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
 
     GPU_GeomSortPushConst pushConst = {};
     pushConst.bitOffset = passNmb * GEOM_SORT_RADIX_BITS;
@@ -6990,11 +7109,11 @@ static void GeomSortingPrefixPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, c
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, pushConst);
 
-    cmdBuffer.CmdDispatch(1, 1, 1);
+    cmdBuffer.CmdDispatch(1, GetGeomViewCount(views), 1);
 }
 
 
-static void GeomSortingScatterPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, CameraGeomCullResources& resources)
+static void GeomSortingScatterPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "Scatter";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -7002,15 +7121,24 @@ static void GeomSortingScatterPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, 
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer.BeginBarrierList()
-        .AddBufferBarrier(*data.pSrcKeyBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .AddBufferBarrier(*data.pSrcIDBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .AddBufferBarrier(*data.pDstKeyBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT)
-        .AddBufferBarrier(*data.pDstIDBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT)
-        .AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .AddBufferBarrier(resources.sortGroupOffsetsBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .AddBufferBarrier(resources.sortBucketBasesBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-    .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(data.GetSrcKeyBuffer(res), stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(data.GetSrcIDBuffer(res), stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(data.GetDstKeyBuffer(res), stage, VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(data.GetDstIDBuffer(res), stage, VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(res.sortGroupOffsetsBuffer, stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(res.sortBucketBasesBuffer, stage, VK_ACCESS_2_SHADER_READ_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_GEOM_SORT_SCATTER);
 
@@ -7021,16 +7149,23 @@ static void GeomSortingScatterPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, 
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_KEY_BUFFER_SRC_DESCRIPTOR_SLOT, 0, *data.pSrcKeyBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_KEY_BUFFER_DST_DESCRIPTOR_SLOT, 0, *data.pDstKeyBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_INST_ID_BUFFER_SRC_DESCRIPTOR_SLOT, 0, *data.pSrcIDBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_INST_ID_BUFFER_DST_DESCRIPTOR_SLOT, 0, *data.pDstIDBuffer),
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
 
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_VIS_INST_COUNT_DESCRIPTOR_SLOT, 0, resources.cullVisInstCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, 0, resources.sortGroupOffsetsBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_BASES_DESCRIPTOR_SLOT, 0, resources.sortBucketBasesBuffer),
-    });
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_KEY_BUFFER_SRC_DESCRIPTOR_SLOT, i, data.GetSrcKeyBuffer(res)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_KEY_BUFFER_DST_DESCRIPTOR_SLOT, i, data.GetDstKeyBuffer(res)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_INST_ID_BUFFER_SRC_DESCRIPTOR_SLOT, i, data.GetSrcIDBuffer(res)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_INST_ID_BUFFER_DST_DESCRIPTOR_SLOT, i, data.GetDstIDBuffer(res)));
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_VIS_INST_COUNT_DESCRIPTOR_SLOT, i, res.cullVisInstCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_OFFSETS_DESCRIPTOR_SLOT, i, res.sortGroupOffsetsBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_SORT_BUCKET_BASES_DESCRIPTOR_SLOT, i, res.sortBucketBasesBuffer));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
 
     GPU_GeomSortPushConst pushConst = {};
     pushConst.bitOffset = passNmb * GEOM_SORT_RADIX_BITS;
@@ -7038,11 +7173,11 @@ static void GeomSortingScatterPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, 
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, pushConst);
 
-    cmdBuffer.CmdDispatch(data.groupCount, 1, 1);
+    cmdBuffer.CmdDispatch(data.groupCount, GetGeomViewCount(views), 1);
 }
 
 
-static void GeomSortingPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, CameraGeomCullResources& resources)
+static void GeomSortingPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const GeomSortPassData& data, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "Bits_%u-%u";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -7053,13 +7188,13 @@ static void GeomSortingPass(vkn::CmdBuffer& cmdBuffer, uint32_t passNmb, const G
     TM_MARKER_C_FMT(passColor, passName, bitsStart, bitsEnd);
     TM_GPU_MARKER_C_FMT(cmdBuffer, passColor, passName, bitsStart, bitsEnd);
 
-    GeomSortingHistogramPass(cmdBuffer, passNmb, data, resources);
-    GeomSortingPrefixPass(cmdBuffer, passNmb, data, resources);
-    GeomSortingScatterPass(cmdBuffer, passNmb, data, resources);
+    GeomSortingHistogramPass(cmdBuffer, passNmb, data, views);
+    GeomSortingPrefixPass(cmdBuffer, passNmb, data, views);
+    GeomSortingScatterPass(cmdBuffer, passNmb, data, views);
 }
 
 
-static void GeomSortingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources)
+static void GeomSortingPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, uint32_t firstPass)
 {
     static constexpr const char* passName = "Sorting";
     static constexpr uint32_t passColor = 0x84B7E1;
@@ -7067,29 +7202,31 @@ static void GeomSortingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& 
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
+    CORE_ASSERT(firstPass < GEOM_SORT_PASS_COUNT);
+
     GeomSortPassData data = {};
+    data.srcIdx = 0;
     data.groupCount = math::CeilDiv(s_cpuInstData.size(), GEOM_SORT_CS_GROUP_SIZE);
 
-    data.pSrcKeyBuffer = &resources.cullVisInstSortKeysPingPongBuffers[0];
-    data.pDstKeyBuffer = &resources.cullVisInstSortKeysPingPongBuffers[1];
-    data.pSrcIDBuffer = &resources.cullVisInstIDsPingPongBuffers[0];
-    data.pDstIDBuffer = &resources.cullVisInstIDsPingPongBuffers[1];
+    for (uint32_t pass = firstPass; pass < GEOM_SORT_PASS_COUNT; ++pass) {
+        GeomSortingPass(cmdBuffer, pass, data, views);
 
-    for (uint32_t pass = 0; pass < GEOM_SORT_PASS_COUNT; ++pass) {
-        GeomSortingPass(cmdBuffer, pass, data, resources);
-        
-        std::swap(data.pSrcKeyBuffer, data.pDstKeyBuffer);
-        std::swap(data.pSrcIDBuffer, data.pDstIDBuffer);
+        data.srcIdx = 1 - data.srcIdx;
     }
 
-    if (&resources.GetCullVisInstSortKeysBuffer() == data.pDstKeyBuffer) {
-        std::swap(*data.pSrcKeyBuffer, *data.pDstKeyBuffer);
-        std::swap(*data.pSrcIDBuffer, *data.pDstIDBuffer);
+    // The last pass wrote the buffers now at srcIdx, while the batching and the draws read the ones at 0
+    if (data.srcIdx != 0) {
+        for (const GeomView& view : views) {
+            CameraGeomCullResources& res = *view.pCullResources;
+
+            std::swap(res.cullVisInstSortKeysPingPongBuffers[0], res.cullVisInstSortKeysPingPongBuffers[1]);
+            std::swap(res.cullVisInstIDsPingPongBuffers[0], res.cullVisInstIDsPingPongBuffers[1]);
+        }
     }
 }
 
 
-static void GeomBatchMarkStartsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources)
+static void GeomBatchMarkStartsPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "MarkBatchStarts";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -7097,59 +7234,83 @@ static void GeomBatchMarkStartsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullRes
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer
-        .BeginBarrierList()
-            .AddBufferBarrier(resources.GetCullVisInstSortKeysBuffer(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.batchStartFlagsBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
-        .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(res.GetCullVisInstSortKeysBuffer(), stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.batchStartFlagsBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_GEOM_BATCH_MARK_STARTS);
 
     cmdBuffer.CmdBindPSO(pso);
-    
+
     cmdBuffer.CmdBindDescriptorBufferSets(pso, {
         .elemIndex = GetDescriptorSetIndex(CommonDescSetDesc{}),
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, 0, resources.GetCullVisInstSortKeysBuffer()),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, 0, resources.cullVisInstCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_START_FLAGS_UAV_DESCRIPTOR_SLOT, 0, resources.batchStartFlagsBuffer),
-    });
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
 
-    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_BATCH_CS_GROUP_SIZE), 1, 1);
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, i, res.GetCullVisInstSortKeysBuffer()));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, i, res.cullVisInstCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_START_FLAGS_UAV_DESCRIPTOR_SLOT, i, res.batchStartFlagsBuffer));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
+
+    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_BATCH_CS_GROUP_SIZE), GetGeomViewCount(views), 1);
 }
 
 
-static void GeomPrefixSumScanBlocksPass(
-    vkn::CmdBuffer& cmdBuffer,
-    vkn::Buffer& input,
-    vkn::Buffer& output,
-    vkn::Buffer& blockSums,
-    uint32_t maxElemCount
-) {
+// The batch prefix sum's level 0 scans a view's batch start flags into its batch prefixes. Every next level scans
+// the block sums of the previous one into the previous one's block offsets.
+static vkn::Buffer& GetGeomPrefixSumInput(CameraGeomCullResources& res, uint32_t level)
+{
+    return level == 0 ? res.batchStartFlagsBuffer : res.prefixSumLevelResources[level - 1].blockSums;
+}
+
+
+static vkn::Buffer& GetGeomPrefixSumOutput(CameraGeomCullResources& res, uint32_t level)
+{
+    return level == 0 ? res.batchPrefixBuffer : res.prefixSumLevelResources[level - 1].blockOffsets;
+}
+
+
+static void GeomPrefixSumScanBlocksPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, uint32_t level, uint32_t maxElemCount)
+{
     static constexpr const char* passName = "PrefixSumScanBlocks";
     static constexpr uint32_t passColor = 0x67A6D8;
 
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
     vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
 
-    if (&input == &output) {
-        barriers.AddBufferBarrier(input, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-    } else {
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
         barriers
-            .AddBufferBarrier(input, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-            .AddBufferBarrier(output, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+            .AddBufferBarrier(GetGeomPrefixSumInput(res, level), stage, VK_ACCESS_2_SHADER_READ_BIT)
+            .AddBufferBarrier(GetGeomPrefixSumOutput(res, level), stage, VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(res.prefixSumLevelResources[level].blockSums, stage, VK_ACCESS_2_SHADER_WRITE_BIT);
     }
 
-    barriers
-        .AddBufferBarrier(blockSums, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT)
-    .Push();
-
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_PREFIX_SUM_SCAN_BLOCKS);
 
@@ -7160,42 +7321,50 @@ static void GeomPrefixSumScanBlocksPass(
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW,
-        std::array {
-            vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_INPUT_DESCRIPTOR_SLOT, 0, input),
-            vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_OUTPUT_DESCRIPTOR_SLOT, 0, output),
-            vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_BLOCK_SUMS_DESCRIPTOR_SLOT, 0, blockSums),
-        });
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
+
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_INPUT_DESCRIPTOR_SLOT, i, GetGeomPrefixSumInput(res, level)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_OUTPUT_DESCRIPTOR_SLOT, i, GetGeomPrefixSumOutput(res, level)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_BLOCK_SUMS_DESCRIPTOR_SLOT, i, res.prefixSumLevelResources[level].blockSums));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, GPU_PrefixSumPushConst {
         .maxElemCount = maxElemCount
     });
 
-
     const uint32_t blockCount = math::CeilDiv(maxElemCount, PREFIX_SUM_BLOCK_SIZE);
 
-    cmdBuffer.CmdDispatch(blockCount, 1, 1);
+    cmdBuffer.CmdDispatch(blockCount, GetGeomViewCount(views), 1);
 }
 
 
-static void GeomPrefixSumAddBlockOffsetsPass(
-    vkn::CmdBuffer& cmdBuffer,
-    vkn::Buffer& output,
-    vkn::Buffer& blockOffsets,
-    uint32_t maxElemCount
-) {
+static void GeomPrefixSumAddBlockOffsetsPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, uint32_t level, uint32_t maxElemCount)
+{
     static constexpr const char* passName = "PrefixSumAddBlockOffsets";
     static constexpr uint32_t passColor = 0x67A6D8;
 
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer
-        .BeginBarrierList()
-            .AddBufferBarrier(output, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT)
-            .AddBufferBarrier(blockOffsets, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT)
-        .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(GetGeomPrefixSumOutput(res, level), stage, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT)
+            .AddBufferBarrier(res.prefixSumLevelResources[level].blockOffsets, stage, VK_ACCESS_2_SHADER_READ_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_PREFIX_SUM_ADD_OFFSETS);
 
@@ -7206,12 +7375,17 @@ static void GeomPrefixSumAddBlockOffsetsPass(
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW,
-        std::array {
-            vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_OUTPUT_DESCRIPTOR_SLOT, 0, output),
-            vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_BLOCK_OFFSETS_DESCRIPTOR_SLOT, 0, blockOffsets),
-        }
-    );
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
+
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_OUTPUT_DESCRIPTOR_SLOT, i, GetGeomPrefixSumOutput(res, level)));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(PREFIX_SUM_BLOCK_OFFSETS_DESCRIPTOR_SLOT, i, res.prefixSumLevelResources[level].blockOffsets));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, GPU_PrefixSumPushConst {
         .maxElemCount = maxElemCount
@@ -7219,48 +7393,37 @@ static void GeomPrefixSumAddBlockOffsetsPass(
 
     const uint32_t blockCount = math::CeilDiv(maxElemCount, PREFIX_SUM_BLOCK_SIZE);
 
-    cmdBuffer.CmdDispatch(blockCount, 1, 1);
+    cmdBuffer.CmdDispatch(blockCount, GetGeomViewCount(views), 1);
 }
 
 
-static void GeomPrefixSumPassInternal(
-    vkn::CmdBuffer& cmdBuffer,
-    vkn::Buffer& input,
-    vkn::Buffer& output,
-    uint32_t elementCount,
-    uint32_t level,
-    CameraGeomCullResources& resources
-) {
+static void GeomPrefixSumPassInternal(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, uint32_t elementCount, uint32_t level)
+{
     TM_MARKER_C_FMT(0x67A6D8, "Level_%u (elems: %u)", level, elementCount);
     TM_GPU_MARKER_C_FMT(cmdBuffer, 0x67A6D8, "Level_%u (elems: %u)", level, elementCount);
 
     CORE_ASSERT(elementCount > 0);
-    CORE_ASSERT(level < resources.prefixSumLevelResources.size());
-
-    GeomPrefixSumLevelResources& levelRes = resources.prefixSumLevelResources[level];
+    CORE_ASSERT_MSG(std::ranges::all_of(views, [level](const GeomView& view) {
+        return level < view.pCullResources->prefixSumLevelResources.size();
+    }), "Geom prefix sum level %u isn't allocated", level);
 
     const uint32_t blockCount = math::CeilDiv(elementCount, PREFIX_SUM_BLOCK_SIZE);
 
-    GeomPrefixSumScanBlocksPass(cmdBuffer, input, output, levelRes.blockSums, elementCount);
+    GeomPrefixSumScanBlocksPass(cmdBuffer, views, level, elementCount);
 
     // There is only one block, therefore its local prefix sum is already the global prefix sum.
     if (blockCount <= 1) {
         return;
     }
 
-    GeomPrefixSumPassInternal(cmdBuffer, levelRes.blockSums, levelRes.blockOffsets, blockCount, level + 1, resources);
+    GeomPrefixSumPassInternal(cmdBuffer, views, blockCount, level + 1);
 
-    GeomPrefixSumAddBlockOffsetsPass(cmdBuffer, output, levelRes.blockOffsets, elementCount);
+    GeomPrefixSumAddBlockOffsetsPass(cmdBuffer, views, level, elementCount);
 }
 
 
-static void GeomPrefixSumPass(
-    vkn::CmdBuffer& cmdBuffer,
-    vkn::Buffer& input,
-    vkn::Buffer& output,
-    uint32_t elementCount,
-    CameraGeomCullResources& resources
-) {
+static void GeomPrefixSumPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, uint32_t elementCount)
+{
     static constexpr const char* passName = "GeomPrefixSum";
     static constexpr uint32_t passColor = 0x67A6D8;
 
@@ -7271,14 +7434,15 @@ static void GeomPrefixSumPass(
         return;
     }
 
-    CORE_ASSERT_MSG(elementCount <= resources.prefixSumMaxElementCount, "Geom prefix sum element count %u exceeds allocated maximum %u",
-        elementCount, resources.prefixSumMaxElementCount);
+    CORE_ASSERT_MSG(std::ranges::all_of(views, [elementCount](const GeomView& view) {
+        return elementCount <= view.pCullResources->prefixSumMaxElementCount;
+    }), "Geom prefix sum element count %u exceeds the allocated maximum", elementCount);
 
-    GeomPrefixSumPassInternal(cmdBuffer, input, output, elementCount, 0, resources);
+    GeomPrefixSumPassInternal(cmdBuffer, views, elementCount, 0);
 }
 
 
-static void GeomBatchScatterStartsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources)
+static void GeomBatchScatterStartsPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "ScatterBatchStarts";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -7286,41 +7450,56 @@ static void GeomBatchScatterStartsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCull
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer
-        .BeginBarrierList()
-            .AddBufferBarrier(resources.GetCullVisInstSortKeysBuffer(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.batchStartFlagsBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.batchPrefixBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.batchCountBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
-            .AddBufferBarrier(resources.batchFirstInstBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
-            .AddBufferBarrier(resources.matTypeFirstBatchBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
-        .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(res.GetCullVisInstSortKeysBuffer(), stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.batchStartFlagsBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.batchPrefixBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.batchCountBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+            .AddBufferBarrier(res.batchFirstInstBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+            .AddBufferBarrier(res.matTypeFirstBatchBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_GEOM_BATCH_SCATTER_STARTS);
 
     cmdBuffer.CmdBindPSO(pso);
-    
+
     cmdBuffer.CmdBindDescriptorBufferSets(pso, {
         .elemIndex = GetDescriptorSetIndex(CommonDescSetDesc{}),
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, 0, resources.GetCullVisInstSortKeysBuffer()),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, 0, resources.cullVisInstCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_START_FLAGS_UAV_DESCRIPTOR_SLOT, 0, resources.batchStartFlagsBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_PREFIX_DESCRIPTOR_SLOT, 0, resources.batchPrefixBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_COUNT_DESCRIPTOR_SLOT, 0, resources.batchCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_FIRST_INST_DESCRIPTOR_SLOT, 0, resources.batchFirstInstBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_MAT_TYPE_FIRST_BATCH_DESCRIPTOR_SLOT, 0, resources.matTypeFirstBatchBuffer),
-    });
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
 
-    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_BATCH_CS_GROUP_SIZE), 1, 1);
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, i, res.GetCullVisInstSortKeysBuffer()));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, i, res.cullVisInstCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_START_FLAGS_UAV_DESCRIPTOR_SLOT, i, res.batchStartFlagsBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_PREFIX_DESCRIPTOR_SLOT, i, res.batchPrefixBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_COUNT_DESCRIPTOR_SLOT, i, res.batchCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_FIRST_INST_DESCRIPTOR_SLOT, i, res.batchFirstInstBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_MAT_TYPE_FIRST_BATCH_DESCRIPTOR_SLOT, i, res.matTypeFirstBatchBuffer));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
+
+    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_BATCH_CS_GROUP_SIZE), GetGeomViewCount(views), 1);
 }
 
 
-static void GeomBatchGenerateCmdsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources)
+static void GeomBatchGenerateCmdsPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "GenerateCmds";
     static constexpr uint32_t passColor = 0x67A6D8;
@@ -7328,37 +7507,54 @@ static void GeomBatchGenerateCmdsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullR
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    cmdBuffer
-        .BeginBarrierList()
-            .AddBufferBarrier(s_commonMeshLODBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(s_commonMeshBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.batchCountBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.batchFirstInstBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.matTypeFirstBatchBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.GetCullVisInstSortKeysBuffer(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
-            .AddBufferBarrier(resources.drawCmdBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
-            .AddBufferBarrier(resources.drawCmdCountsBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
-        .Push();
+    constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
+
+    barriers
+        .AddBufferBarrier(s_commonMeshLODBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+        .AddBufferBarrier(s_commonMeshBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    for (const GeomView& view : views) {
+        CameraGeomCullResources& res = *view.pCullResources;
+
+        barriers
+            .AddBufferBarrier(res.batchCountBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.batchFirstInstBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.matTypeFirstBatchBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.cullVisInstCountBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.GetCullVisInstSortKeysBuffer(), stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+            .AddBufferBarrier(res.drawCmdBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+            .AddBufferBarrier(res.drawCmdCountsBuffer, stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
+
+    barriers.Push();
 
     vkn::PSO& pso = GetPSO(PASS_ID_GEOM_BATCH_GENERATE_CMDS);
 
     cmdBuffer.CmdBindPSO(pso);
-    
+
     cmdBuffer.CmdBindDescriptorBufferSets(pso, {
         .elemIndex = GetDescriptorSetIndex(CommonDescSetDesc{}),
         .shaderSetIdx = DESC_SET_PER_FRAME
     });
 
-    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, std::array{
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_COUNT_DESCRIPTOR_SLOT, 0, resources.batchCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_FIRST_INST_DESCRIPTOR_SLOT, 0, resources.batchFirstInstBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_MAT_TYPE_FIRST_BATCH_DESCRIPTOR_SLOT, 0, resources.matTypeFirstBatchBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, 0, resources.cullVisInstCountBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, 0, resources.GetCullVisInstSortKeysBuffer()),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_DRAW_CMDS_UAV_DESCRIPTOR_SLOT, 0, resources.drawCmdBuffer),
-        vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_DRAW_CMD_COUNTS_UAV_DESCRIPTOR_SLOT, 0, resources.drawCmdCountsBuffer),
-    });
+    static std::vector<vkn::PushDescriptor> pushDescriptors;
+    pushDescriptors.clear();
+
+    for (uint32_t i = 0; i < views.size(); ++i) {
+        CameraGeomCullResources& res = *views[i].pCullResources;
+
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_COUNT_DESCRIPTOR_SLOT, i, res.batchCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_FIRST_INST_DESCRIPTOR_SLOT, i, res.batchFirstInstBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_MAT_TYPE_FIRST_BATCH_DESCRIPTOR_SLOT, i, res.matTypeFirstBatchBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_VIS_INST_COUNT_DESCRIPTOR_SLOT, i, res.cullVisInstCountBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_SORTED_KEYS_DESCRIPTOR_SLOT, i, res.GetCullVisInstSortKeysBuffer()));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_DRAW_CMDS_UAV_DESCRIPTOR_SLOT, i, res.drawCmdBuffer));
+        pushDescriptors.emplace_back(vkn::PushDescriptor::StorageBuffer(GEOM_BATCH_DRAW_CMD_COUNTS_UAV_DESCRIPTOR_SLOT, i, res.drawCmdCountsBuffer));
+    }
+
+    cmdBuffer.CmdPushDescriptors(pso, DESC_SET_PER_DRAW, pushDescriptors);
 
     GPU_GeomBatchPushConst pushConst = {};
 
@@ -7368,11 +7564,11 @@ static void GeomBatchGenerateCmdsPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullR
 
     cmdBuffer.CmdPushConstants(pso, VK_SHADER_STAGE_COMPUTE_BIT, pushConst);
 
-    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_BATCH_CS_GROUP_SIZE), 1, 1);
+    cmdBuffer.CmdDispatch(math::CeilDiv(s_cpuInstData.size(), GEOM_BATCH_CS_GROUP_SIZE), GetGeomViewCount(views), 1);
 }
 
 
-static void GeomBatchingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources)
+static void GeomBatchingPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views)
 {
     static constexpr const char* passName = "Batching";
     static constexpr uint32_t passColor = 0x84B7E1;
@@ -7380,42 +7576,21 @@ static void GeomBatchingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources&
     TM_MARKER_C(passColor, passName);
     TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
 
-    GeomBatchMarkStartsPass(cmdBuffer, resources);
+    GeomBatchMarkStartsPass(cmdBuffer, views);
 
-    GeomPrefixSumPass(cmdBuffer, resources.batchStartFlagsBuffer, resources.batchPrefixBuffer, s_cpuInstData.size(), resources);
+    GeomPrefixSumPass(cmdBuffer, views, s_cpuInstData.size());
 
-    GeomBatchScatterStartsPass(cmdBuffer, resources);
-    GeomBatchGenerateCmdsPass(cmdBuffer, resources);
+    GeomBatchScatterStartsPass(cmdBuffer, views);
+    GeomBatchGenerateCmdsPass(cmdBuffer, views);
 }
 
 
-static void GeomPreparingPass(vkn::CmdBuffer& cmdBuffer, CameraGeomCullResources& resources, vkn::Buffer& camDataBuffer, uint32_t camDataOffset, bool coverageCulling, bool frustumCulling, bool hzbCulling)
+static void GeomPreparingPass(vkn::CmdBuffer& cmdBuffer, std::span<const GeomView> views, bool coverageCulling, bool frustumCulling, bool hzbCulling, bool sortByDepth)
 {
-    {
-        static constexpr const char* passName = "ResetCounters";
-        static constexpr uint32_t passColor = 0x84B7E1;
-
-        TM_MARKER_C(passColor, passName);
-        TM_GPU_MARKER_C(cmdBuffer, passColor, passName);
-        
-        vkn::BarrierList& barriers = cmdBuffer.BeginBarrierList();
-    
-        barriers.AddBufferBarrier(resources.cullVisInstCountBuffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        barriers.AddBufferBarrier(resources.batchCountBuffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        barriers.AddBufferBarrier(resources.drawCmdCountsBuffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        barriers.AddBufferBarrier(resources.matTypeFirstBatchBuffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        
-        barriers.Push();
-        
-        cmdBuffer.CmdFillBuffer(resources.cullVisInstCountBuffer, 0);
-        cmdBuffer.CmdFillBuffer(resources.batchCountBuffer, 0);
-        cmdBuffer.CmdFillBuffer(resources.drawCmdCountsBuffer, 0);
-        cmdBuffer.CmdFillBuffer(resources.matTypeFirstBatchBuffer, 0);
-    }
-
-    GeomCullingPass(cmdBuffer, resources, camDataBuffer, camDataOffset, coverageCulling, frustumCulling, hzbCulling);
-    GeomSortingPass(cmdBuffer, resources);
-    GeomBatchingPass(cmdBuffer, resources);
+    GeomResetCountersPass(cmdBuffer, views);
+    GeomCullingPass(cmdBuffer, views, coverageCulling, frustumCulling, hzbCulling);
+    GeomSortingPass(cmdBuffer, views, sortByDepth ? 0 : GEOM_SORT_DEPTH_PASS_COUNT);
+    GeomBatchingPass(cmdBuffer, views);
 }
 
 
@@ -7431,7 +7606,13 @@ static void PrepareMainCamGeomPass(vkn::CmdBuffer& cmdBuffer)
     const bool hzbCulling = s_useMeshCulling && s_useMeshHZBCulling;
     const bool coverageCulling = false;
 
-    GeomPreparingPass(cmdBuffer, s_mainCamResources.cullResources, GetMainCamCullDataBuffer(), 0, coverageCulling, frustumCulling, hzbCulling);
+    const GeomView view = {
+        .pCullResources = &s_mainCamResources.cullResources,
+        .pCamDataBuffer = &GetMainCamCullDataBuffer(),
+        .camDataOffset = 0,
+    };
+
+    GeomPreparingPass(cmdBuffer, std::span(&view, 1), coverageCulling, frustumCulling, hzbCulling, true);
 }
 #pragma endregion GEOM
 
@@ -7853,13 +8034,18 @@ static void PrepareCsmSplitsGeomPass(vkn::CmdBuffer& cmdBuffer)
     const bool hzbCulling = s_useMeshCulling && s_useCsmMeshHZBCulling;
     const bool coverageCulling = s_useMeshCulling && s_useCsmMeshCoverageCulling;
 
+    std::array<GeomView, CSM_SPLIT_COUNT> views;
+
     for (uint32_t i = 0; i < CSM_SPLIT_COUNT; ++i) {
-        TM_MARKER_C_FMT(0x959DA3, "Split_%u", i);
-        TM_GPU_MARKER_C_FMT(cmdBuffer, 0x959DA3, "Split_%u", i);
-        
-        GeomPreparingPass(cmdBuffer, s_csmCamsResources[i].cullResources, s_csmCamsResources[i].splitDataBuffer, 
-            offsetof(GPU_CsmSplitData, camData), coverageCulling, frustumCulling, hzbCulling);
+        views[i] = GeomView {
+            .pCullResources = &s_csmCamsResources[i].cullResources,
+            .pCamDataBuffer = &s_csmCamsResources[i].splitDataBuffer,
+            .camDataOffset = static_cast<uint32_t>(offsetof(GPU_CsmSplitData, camData)),
+        };
     }
+
+    // Depth-only shadow rendering gains little from front-to-back order inside a batch: the splits skip the depth sort passes
+    GeomPreparingPass(cmdBuffer, views, coverageCulling, frustumCulling, hzbCulling, false);
 }
 
 

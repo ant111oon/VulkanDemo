@@ -16,11 +16,12 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPA
     GroupMemoryBarrierWithGroupSync();
 
     const uint group = groupID.x;
+    const uint viewIdx = groupID.y;
 
     const uint wordIndex = groupThreadID / GEOM_SORT_RADIX_MASK_WORD_BITS;
     const uint bitIndex = groupThreadID % GEOM_SORT_RADIX_MASK_WORD_BITS;
 
-    const uint instCount = GEOM_SORT_VIS_INST_COUNT[0];
+    const uint instCount = GEOM_SORT_VIS_INST_COUNT[viewIdx][0];
     const uint instIndex = dispatchThreadID.x;
     const bool isValid = instIndex < instCount;
 
@@ -30,7 +31,7 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPA
     uint instMaskIndex = 0;
 
     if (isValid) {
-        sortKey = GEOM_SORT_KEY_BUFFER_SRC[instIndex];
+        sortKey = GEOM_SORT_KEY_BUFFER_SRC[viewIdx][instIndex];
 
         bucket = sortKey.GetDigits(GEOM_SORT_BIT_OFFSET, GEOM_SORT_RADIX_BITS);
 
@@ -59,13 +60,13 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPA
     localRank += countbits(word & bitsBeforeCurrentBit);
 
     const uint groupBucketIndex = group * GEOM_SORT_RADIX_BUCKET_COUNT + bucket;
-    const uint previousGroupsCount = GEOM_SORT_BUCKET_OFFSETS[groupBucketIndex];
-    const uint bucketBase = GEOM_SORT_BUCKET_BASES[bucket];
-    
+    const uint previousGroupsCount = GEOM_SORT_BUCKET_OFFSETS[viewIdx][groupBucketIndex];
+    const uint bucketBase = GEOM_SORT_BUCKET_BASES[viewIdx][bucket];
+
     const uint dstIndex = bucketBase + previousGroupsCount + localRank;
 
-    const uint instID = GEOM_SORT_INST_ID_BUFFER_SRC[instIndex];
+    const uint instID = GEOM_SORT_INST_ID_BUFFER_SRC[viewIdx][instIndex];
 
-    GEOM_SORT_KEY_BUFFER_DST[dstIndex] = sortKey;
-    GEOM_SORT_INST_ID_BUFFER_DST[dstIndex] = instID;
+    GEOM_SORT_KEY_BUFFER_DST[viewIdx][dstIndex] = sortKey;
+    GEOM_SORT_INST_ID_BUFFER_DST[viewIdx][dstIndex] = instID;
 }

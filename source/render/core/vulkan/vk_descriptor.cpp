@@ -97,7 +97,7 @@ namespace vkn
         std::vector<VkDescriptorSetLayoutBinding> bindings(descriptorInfos.size());
         
         std::vector<VkDescriptorBindingFlags> bindingsFlags(descriptorInfos.size());
-        bindingsFlags.clear();
+        bool hasBindingFlags = false;
 
         m_descriptors.resize(m_descriptors.size());
 
@@ -121,9 +121,8 @@ namespace vkn
 
             descriptorsCount += descriptorInfo.count;
 
-            if (descriptorInfo.flags != 0) {
-                bindingsFlags.emplace_back(descriptorInfo.flags);
-            }
+            bindingsFlags[i] = descriptorInfo.flags;
+            hasBindingFlags = hasBindingFlags || descriptorInfo.flags != 0;
 
             Descriptor descriptor = {};
             descriptor.binding = descriptorInfo.binding;
@@ -141,8 +140,8 @@ namespace vkn
 
         VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsCreateInfo = {};
         bindingFlagsCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT;
-        bindingFlagsCreateInfo.bindingCount = bindingsFlags.size();
-        bindingFlagsCreateInfo.pBindingFlags = bindingsFlags.empty() ? nullptr : bindingsFlags.data();
+        bindingFlagsCreateInfo.bindingCount = hasBindingFlags ? static_cast<uint32_t>(bindingsFlags.size()) : 0u;
+        bindingFlagsCreateInfo.pBindingFlags = hasBindingFlags ? bindingsFlags.data() : nullptr;
 
         createInfo.pNext = &bindingFlagsCreateInfo;
 

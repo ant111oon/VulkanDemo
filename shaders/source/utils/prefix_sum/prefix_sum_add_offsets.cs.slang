@@ -9,8 +9,9 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID))
 {
     const uint localID = groupThreadID;
     const uint blockID = groupID.x;
+    const uint arrayIdx = groupID.y;
 
-    const uint blockOffset = PREFIX_SUM_BLOCK_OFFSETS[blockID];
+    const uint blockOffset = PREFIX_SUM_BLOCK_OFFSETS[arrayIdx][blockID];
 
     const uint blockBase = blockID * PREFIX_SUM_BLOCK_SIZE;
 
@@ -18,10 +19,10 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID))
     const uint index1 = blockBase + localID + PREFIX_SUM_GROUP_SIZE;
 
     if (index0 < PREFIX_SUM_MAX_ELEMENT_COUNT) {
-        PREFIX_SUM_OUTPUT[index0] += blockOffset;
+        PREFIX_SUM_OUTPUT[arrayIdx][index0] += blockOffset;
     }
 
     if (index1 < PREFIX_SUM_MAX_ELEMENT_COUNT) {
-        PREFIX_SUM_OUTPUT[index1] += blockOffset;
+        PREFIX_SUM_OUTPUT[arrayIdx][index1] += blockOffset;
     }
 }

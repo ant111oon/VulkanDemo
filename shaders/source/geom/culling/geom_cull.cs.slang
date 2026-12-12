@@ -67,7 +67,7 @@ bool GeomCullVisibility(in GPU_GeomInst inst, out GPU_GeomSortKey sortKey)
     GPU_SBox sbox = inst.aabbWCS.GetSBox(HZB_CULLING_VIEW_PROJ_MATR_PREV);
     sbox.Saturate();
 
-    if (GEOM_CULL_IS_HZB_CULLING_ENABLED && !HZB_Visibility(aabb, sbox, GEOM_CULL_HZB)) {
+    if (GEOM_CULL_IS_HZB_CULLING_ENABLED && !HZB_Visibility(aabb, sbox, GEOM_CULL_HZB[GEOM_CULL_VIEW_IDX])) {
         return false;
     }
 
@@ -87,8 +87,11 @@ groupshared uint GROUP_CULL_VIS_INST_OFFSET;
 
 [numthreads(GEOM_CULL_CS_GROUP_SIZE, 1, 1)]
 [shader("compute")]
-void main(SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPATCH_THREAD_ID(dispatchThreadID))
+void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPATCH_THREAD_ID(dispatchThreadID))
 {
+    const uint viewIdx = groupID.y;
+    GEOM_CULL_VIEW_IDX = viewIdx;
+
     if (groupThreadID == 0) {
         GROUP_CULL_VIS_INST_COUNTER = 0;
         GROUP_CULL_VIS_INST_OFFSET = 0;
@@ -117,7 +120,7 @@ void main(SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPATCH_THREAD_ID(dispatch
     GroupMemoryBarrierWithGroupSync();
 
     if (groupThreadID == 0 && GROUP_CULL_VIS_INST_COUNTER > 0) { ;
-        InterlockedAdd(GEOM_CULL_VIS_INST_COUNTER[0], GROUP_CULL_VIS_INST_COUNTER, GROUP_CULL_VIS_INST_OFFSET);
+        InterlockedAdd(GEOM_CULL_VIS_INST_COUNTER[viewIdx][0], GROUP_CULL_VIS_INST_COUNTER, GROUP_CULL_VIS_INST_OFFSET);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -125,8 +128,8 @@ void main(SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPATCH_THREAD_ID(dispatch
     if (isVisible) {
         const uint index = GROUP_CULL_VIS_INST_OFFSET + groupLocalIndex;
 
-        GEOM_CULL_VIS_INST_SORT_KEYS[index] = sortKey;
-        GEOM_CULL_VIS_INST_IDS[index] = instID;
+        GEOM_CULL_VIS_INST_SORT_KEYS[viewIdx][index] = sortKey;
+        GEOM_CULL_VIS_INST_IDS[viewIdx][index] = instID;
 
     #ifdef ENV_DEBUG
         GPU_DbgCullInstData dbgData = GPU_DbgCullInstData();
