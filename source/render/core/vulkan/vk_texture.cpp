@@ -1,6 +1,6 @@
 #include "pch.h"
 
-#include "vk_Texture.h"
+#include "vk_texture.h"
 #include "vk_utils.h"
 
 
@@ -467,7 +467,15 @@ namespace vkn
 
     bool Texture::IsStencil() const
     {
-        return GetFormat() == VK_IMAGE_ASPECT_STENCIL_BIT;
+        switch(GetFormat()) {
+            case VK_FORMAT_S8_UINT:
+            case VK_FORMAT_D16_UNORM_S8_UINT:
+            case VK_FORMAT_D24_UNORM_S8_UINT:
+            case VK_FORMAT_D32_SFLOAT_S8_UINT:
+                return true;
+            default:
+                return false;
+        }
     }
 
 

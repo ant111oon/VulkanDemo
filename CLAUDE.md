@@ -40,7 +40,8 @@ cd build && ./VkEngine.exe [path/to/scene.gltf]
 ### Layers
 - `source/core/` — engine-agnostic code: Win32 window and event queue (`platform/`), math (frustum, AABB, transforms on glm), camera, Tracy-based profiler macros (`TM_MARKER_C`, `TM_GPU_MARKER_C`, …), and logging/assert macros (`CORE_LOG_*`, `CORE_ASSERT*`).
 - `source/render/core/vulkan/` — thin RAII wrappers in namespace `vkn` (`Instance`, `Device`, `Swapchain`, `Allocator` are singletons reached through `::Inst()`; `Buffer`, `Texture`, `TextureView`, `PSO`, `CmdBuffer`, `DescriptorBuffer`, …). Use `VK_CHECK` and `VK_ASSERT*` from `vk_core.h`. Textures and buffers carry access trackers (`vk_resource_access_tracker.h`), so barriers name only the *destination* layout/stage/access through `cmdBuffer.BeginBarrierList().AddTextureBarrier(...)/AddBufferBarrier(...).Push()`.
-- `source/render/debug/dbg_ui.*` — ImGui integration. It compiles to no-ops without `ENG_ENABLE_DBG_DRAW`.
+- `source/render/debug/dbg_ui.*` — ImGui integration, `eng::dbg::UI`: the ImGui context, Win32/Vulkan backends, window events, frame recording and texture IDs. It compiles to no-ops without `ENG_ENABLE_DBG_DRAW`.
+- `source/render/debug/dbg_perf_stats.*`, `dbg_mem_stats.*`, `dbg_ui_widgets.*` — the Debug window's Performance header, in namespace `eng::dbg`. It has GPU/CPU tabs with per-pass timings and pipeline statistics from the profiler, plus a MEMORY tab with heap budgets and the tracked `vkn` textures and buffers. `dbg_ui_widgets` holds the table, sort, plot and bar helpers they share. Compiled only with both `ENG_ENABLE_DBG_DRAW` and `ENG_PROFILING_ENABLED`; `DrawDebugWindow()` in `main.cpp` calls `DrawPerfStats()` and `UpdateMemoryStats()`.
 - `source/main.cpp` — **the renderer and application itself**: all GPU structs, resources (file-static `s_*` globals), descriptor/PSO setup, scene loading, every render pass, and the frame loop.
 
 ### Vulkan feature model

@@ -6,7 +6,7 @@
 #endif
 
 
-namespace eng
+namespace eng::dbg
 {
 #ifdef ENG_ENABLE_DBG_DRAW
     static ImGuiMouseButton_ WndMouseButtonTypeToImGui(WndMouseButtonType type)
@@ -191,17 +191,17 @@ namespace eng
     }
 #endif
 
-    DbgUI::~DbgUI()
+    UI::~UI()
     {
         Destroy();
     }
 
 
-    DbgUI& DbgUI::Create(Window& window, vkn::Device& device, VkFormat rtFormat)
+    UI& UI::Create(Window& window, vkn::Device& device, VkFormat rtFormat)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         if (IsCreated()) {
-            CORE_LOG_WARN("DbgUI is already created");
+            CORE_LOG_WARN("Debug UI is already created");
             return *this;
         }
 
@@ -307,7 +307,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::Destroy()
+    UI& UI::Destroy()
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         if (!IsCreated()) {
@@ -344,7 +344,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::ProcessEvent(const WndEvent& event)
+    UI& UI::ProcessEvent(const WndEvent& event)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -398,7 +398,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::BeginFrame(float dt)
+    UI& UI::BeginFrame(float dt)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -417,7 +417,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::EndFrame()
+    UI& UI::EndFrame()
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -429,7 +429,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::Render(vkn::CmdBuffer& cmdBuffer)
+    UI& UI::Render(vkn::CmdBuffer& cmdBuffer)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -442,7 +442,7 @@ namespace eng
     }
 
 
-    DbgUI::TexID DbgUI::AddTexture(const vkn::TextureView& view)
+    UI::TexID UI::AddTexture(const vkn::TextureView& view)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         TexID ID;
@@ -455,7 +455,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::AddTexture(const vkn::TextureView& view, TexID& outID)
+    UI& UI::AddTexture(const vkn::TextureView& view, TexID& outID)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -483,7 +483,7 @@ namespace eng
     }
 
 
-    DbgUI& DbgUI::RemoveTexture(TexID ID)
+    UI& UI::RemoveTexture(TexID ID)
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -506,7 +506,7 @@ namespace eng
     }
 
 
-    bool DbgUI::IsAnyWindowFocused() const
+    bool UI::IsAnyWindowFocused() const
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         CORE_ASSERT(IsCreated());
@@ -517,7 +517,7 @@ namespace eng
     }
 
 
-    bool DbgUI::IsCreated() const
+    bool UI::IsCreated() const
     {
     #ifdef ENG_ENABLE_DBG_DRAW
         return m_state.test(BIT_IS_CREATED);

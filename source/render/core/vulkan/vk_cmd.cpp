@@ -210,10 +210,12 @@ namespace vkn
 
         m_textureBarriers.emplace_back(
             TextureBarrierData{ 
-                dstLayout, 
-                dstStageMask, 
-                dstAccessMask, 
-                aspectMask, 
+                TextureBarrierDataBase {
+                    dstLayout, 
+                    dstStageMask, 
+                    dstAccessMask, 
+                    aspectMask 
+                },
                 baseMip, 
                 mipCount == VK_REMAINING_MIP_LEVELS ? texture.GetMipCount() : mipCount, 
                 baseLayer, 
@@ -233,7 +235,15 @@ namespace vkn
         VK_ASSERT(texture.IsCreated());
 
         m_scTextureBarriers.emplace_back(
-            SCTextureBarrierData{ dstLayout, dstStageMask, dstAccessMask, aspectMask, &texture }
+            SCTextureBarrierData{ 
+                TextureBarrierDataBase {
+                    dstLayout,
+                    dstStageMask,
+                    dstAccessMask,
+                    aspectMask,
+                },
+                &texture
+            }
         );
 
         return *this;

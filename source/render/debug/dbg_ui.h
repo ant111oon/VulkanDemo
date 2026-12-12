@@ -27,9 +27,9 @@
 #endif
 
 
-namespace eng
+namespace eng::dbg
 {
-    class DbgUI
+    class UI
     {
     public:
     #ifdef ENG_ENABLE_DBG_DRAW
@@ -39,26 +39,26 @@ namespace eng
     #endif
 
     public:
-        ENG_DECL_CLASS_NO_COPIABLE(DbgUI);
-        ENG_DECL_CLASS_NO_MOVABLE(DbgUI);
+        ENG_DECL_CLASS_NO_COPIABLE(UI);
+        ENG_DECL_CLASS_NO_MOVABLE(UI);
     
-        DbgUI() = default;
-        ~DbgUI();
+        UI() = default;
+        ~UI();
     
-        DbgUI& Create(Window& window, vkn::Device& device, VkFormat rtFormat);
-        DbgUI& Destroy();
+        UI& Create(Window& window, vkn::Device& device, VkFormat rtFormat);
+        UI& Destroy();
     
-        DbgUI& ProcessEvent(const WndEvent& event);
+        UI& ProcessEvent(const WndEvent& event);
     
-        DbgUI& BeginFrame(float dt);
-        DbgUI& EndFrame();
+        UI& BeginFrame(float dt);
+        UI& EndFrame();
     
-        DbgUI& Render(vkn::CmdBuffer& cmdBuffer);
+        UI& Render(vkn::CmdBuffer& cmdBuffer);
     
         TexID AddTexture(const vkn::TextureView& view);
-        DbgUI& AddTexture(const vkn::TextureView& view, TexID& outID);
+        UI& AddTexture(const vkn::TextureView& view, TexID& outID);
 
-        DbgUI& RemoveTexture(TexID ID);
+        UI& RemoveTexture(TexID ID);
 
         bool IsAnyWindowFocused() const;
     
@@ -76,12 +76,12 @@ namespace eng
 
         struct Hasher0
         {
-            static constexpr uint64_t operator()(TextureHash texHash) { return texHash; }
+            constexpr uint64_t operator()(TextureHash texHash) const { return texHash; }
         };
 
         struct Hasher1
         {
-            static constexpr uint64_t operator()(TexID ID) { return ID; }
+            constexpr uint64_t operator()(TexID ID) const { return ID; }
         };
     
     private:

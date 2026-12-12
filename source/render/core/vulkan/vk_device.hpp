@@ -14,7 +14,7 @@ namespace vkn
     template <typename VkHandle>
     inline Device& DeviceResource<VkHandle>::GetDevice() const
     {
-        VK_ASSERT(IsCreated());
+        VK_ASSERT(this->IsCreated());
         return *m_pOwnerDevice;
     }
 
@@ -22,7 +22,7 @@ namespace vkn
     template <typename VkHandle>
     inline DeviceResource<VkHandle>::~DeviceResource()
     {
-        VK_ASSERT_MSG(!IsCreated(), "Vulkan DeviceResource must be destroyed derived class");
+        VK_ASSERT_MSG(!this->IsCreated(), "Vulkan DeviceResource must be destroyed derived class");
     }
 
 
@@ -52,7 +52,7 @@ namespace vkn
     template <typename CreatorFunc, typename... Args>
     inline DeviceResource<VkHandle>& DeviceResource<VkHandle>::Create(Device* pOwner, const CreatorFunc& Func)
     {
-        VK_ASSERT_MSG(!IsCreated(), "Vulkan DeviceResource must be destroyed by derived class");
+        VK_ASSERT_MSG(!this->IsCreated(), "Vulkan DeviceResource must be destroyed by derived class");
 
         Base::Create(Func);
         
@@ -67,7 +67,7 @@ namespace vkn
     template <typename DestroyerFunc>
     inline DeviceResource<VkHandle>& DeviceResource<VkHandle>::Destroy(const DestroyerFunc &Func)
     {
-        if (!IsCreated()) {
+        if (!this->IsCreated()) {
             return *this;
         }
 
@@ -86,11 +86,11 @@ namespace vkn
     template <typename VkHandle>
     inline DeviceResource<VkHandle>& DeviceResource<VkHandle>::SetDebugName(std::string_view name)
     {
-        VK_ASSERT(IsCreated());
+        VK_ASSERT(this->IsCreated());
 
     #ifdef ENG_VK_OBJ_DEBUG_NAME_ENABLED
         m_debugName = name;
-        utils::SetHandleGPUName(GetDevice(), (uint64_t)Get(), utils::GetObjectType<typename Base::HandleType>(), name);
+        utils::SetHandleGPUName(GetDevice(), (uint64_t)this->Get(), utils::GetObjectType<typename Base::HandleType>(), name);
     #endif
 
         return *this;
