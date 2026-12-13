@@ -8560,12 +8560,40 @@
         0.00800000037997961
       ],
       "mesh": 0
+    },
+    {
+      "name": "Camera",
+      "camera": 0,
+      "translation": [
+        6.0,
+        6.0,
+        0.8
+      ],
+      "rotation": [
+        -0.260419,
+        0.476858,
+        0.150353,
+        0.825943
+      ]
+    }
+  ],
+  "cameras": [
+    {
+      "name": "Camera",
+      "type": "perspective",
+      "perspective": {
+        "aspectRatio": 1.7777777777777777,
+        "yfov": 1.0471975511965976,
+        "znear": 0.01,
+        "zfar": 1000
+      }
     }
   ],
   "scenes": [
     {
       "nodes": [
-        0
+        0,
+        1
       ]
     }
   ],

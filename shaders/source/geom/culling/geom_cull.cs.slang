@@ -137,7 +137,7 @@ void main(SV_GROUP_ID(groupID), SV_GROUP_THREAD_FLAT_ID(groupThreadID), SV_DISPA
         dbgData.lodID = sortKey.lodID;
         dbgData.matType = sortKey.matType;
 
-        GEOM_CULL_DBG_CULL_INST_DATA[instID] = dbgData;
+        GEOM_CULL_DBG_CULL_INST_DATA[viewIdx][instID] = dbgData;
     #endif
     }
 }
